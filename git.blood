@@ -1,4 +1,4 @@
-/// What Git knows about a checkout. Read-only: no fetch, no hooks, no lock files.
+/// What Git knows about a checkout. macOS enforces that asking changes nothing.
 namespace coroner
 
 @derive(std.Json) pub struct GitState {
@@ -6,6 +6,8 @@ namespace coroner
     /// Tracked files with staged or unstaged changes, conflicts included.
     changed: u64
     untracked: u64
+    /// Tracked files marked assume-unchanged or skip-worktree. Git does not report their edits.
+    unchecked: u64
     /// Ignored files and folders. They can hold settings or data that nothing can rebuild.
     ignored: u64
     /// Commits on HEAD that no remote-tracking branch had at the last fetch. A squash merge leaves
@@ -16,39 +18,57 @@ namespace coroner
     locked: bool
 }
 
-priv fn git(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/env")
-    // Older Apple Git ignores --no-lazy-fetch, so also forbid every transport.
-    for a in ["GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", path.clone()] { std.sys.arg(mut cmd, a) }
-    for a in args { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 60_000_000_000)
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        if out.status is .Code { code: 0 } { .Some(out.stdout) } else { .None }
-    } catch { std.sys.IoError { .. } => .None }
+/// A checkout can configure filters that Git runs to compare files, so deny them, and Git itself,
+/// every write and the network.
+priv const READ_ONLY: str = "(version 1)(allow default)(deny file-write*)(deny network*)(allow file-write* (literal \"/dev/null\"))"
+
+/// Runs Git for exactly the checkout at `path`, without the caller's Git environment.
+priv fn git(path: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/var/empty"
+    let all = ["-p", READ_ONLY, "/usr/bin/env", "-i", "HOME=$home", "PATH=/usr/bin:/bin", "LC_ALL=C", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=", "/usr/bin/git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-C", path.clone()].to_vec()
+    for a in args { all.push(a.clone()) }
+    tool("/usr/bin/sandbox-exec", all)
+}
+
+/// Git looks for a repository further up when the one at `path` is damaged.
+priv fn is_checkout(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    let .Some(top) = git(path, ["rev-parse", "--show-toplevel"]) else { return false }
+    record(top) == path
 }
 
 /// Null when any part could not be read, so a partial answer never looks clean.
-pub fn git_state(path: str) -> Option<GitState> needs { std.sys.Process, std.sys.Fs } {
+pub fn git_state(path: str) -> Option<GitState> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !is_checkout(path) { return .None }
     let .Some(dir) = git(path, ["rev-parse", "--absolute-git-dir"]) else { return .None }
     let .Some(head) = git(path, ["rev-parse", "--verify", "HEAD"]) else { return .None }
     let .Some(status) = git(path, ["status", "--porcelain=v1", "--untracked-files=normal", "--ignored=traditional", "--ignore-submodules=none"]) else { return .None }
     let .Some(ahead) = git(path, ["rev-list", "--count", "HEAD", "--not", "--remotes"]) else { return .None }
-    let s = GitState { head: head.trim(), changed: 0, untracked: 0, ignored: 0, unpushed: std.num.parse_u64(ahead.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }, unfinished: .None, locked: false }
+    let .Some(tags) = git(path, ["ls-files", "-v"]) else { return .None }
+    let unpushed = std.num.parse_u64(ahead.trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    let s = GitState { head: head.trim(), changed: 0, untracked: 0, unchecked: 0, ignored: 0, unpushed, unfinished: .None, locked: false }
     for line in status.lines() {
         if line.starts_with("!! ") { s.ignored += 1 } else if line.starts_with("?? ") { s.untracked += 1 } else if line != "" { s.changed += 1 }
     }
-    let at = dir.trim()
-    for mark in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "index.lock"] {
-        if std.sys.Fs.exists(child(at, mark)) ?? true { s.unfinished = .Some(mark.clone()) }
+    for line in tags.lines() {
+        if line != "" && (line.byte(0) == 'S' || line.byte(0) >= 'a' && line.byte(0) <= 'z') { s.unchecked += 1 }
     }
-    s.locked = std.sys.Fs.exists(child(at, "locked")) ?? true
+    let at = record(dir)
+    for mark in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-apply", "rebase-merge", "sequencer", "index.lock"] {
+        let .Some(there) = present(child(at, mark)) else { return .None }
+        if there { s.unfinished = .Some(mark.clone()) }
+    }
+    let .Some(locked) = present(child(at, "locked")) else { return .None }
+    s.locked = locked
     .Some(s)
 }
 
-/// Files under `path` that the checkout around it tracks, so a build cannot bring them back.
-pub fn tracked_files(checkout: str, path: str) -> Option<u64> needs { std.sys.Process } {
-    let .Some(list) = git(checkout, ["ls-files", "--", path.clone()]) else { return .None }
+/// Files under `path` that the checkout around it tracks, so a build cannot bring them back. The
+/// index keeps the spelling a folder had when it was added, so this ignores case.
+pub fn tracked_files(checkout: str, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Env } {
+    let inside = child(checkout, "")
+    if !path.starts_with(inside) || !is_checkout(checkout) { return .None }
+    let below = path[inside.len()..path.len()].clone()
+    let .Some(list) = git(checkout, ["ls-files", "--", ":(top,literal,icase)$below"]) else { return .None }
     let n: u64 = 0
     for line in list.lines() { if line != "" { n += 1 } }
     .Some(n)

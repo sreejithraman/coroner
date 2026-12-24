@@ -1,0 +1,96 @@
+/// Finds which repositories read Git objects that are stored in another folder.
+namespace coroner
+
+/// The checkout at `borrower` breaks without the object store or repository at `lender`.
+pub struct Loan { borrower: str, lender: str }
+
+/// Loans, and the paths that could not be read and may hide another one.
+pub struct Loans { found: Vec<Loan> = [], unread: Vec<str> = [] }
+
+/// Where a `.git` file points. `.Some("")` when the file names nothing, as in some caches.
+pub fn git_link(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(text) = read_file(child(path, ".git")) else { return .None }
+    if !text.starts_with("gitdir: ") { return .Some("") }
+    let named = record(text[8..text.len()].clone())
+    .Some(std.path.normalize(if named.starts_with("/") { named } else { child(path, named) }))
+}
+
+/// The repository a Git directory belongs to: itself, or the one a linked worktree shares.
+/// Nothing if that could not be read.
+pub fn common_dir(git_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if last_name(std.path.parent(git_dir) ?? "") != "worktrees" { return .Some(git_dir.clone()) }
+    let file = child(git_dir, "commondir")
+    if read_file(file) is .Some(text) {
+        let named = record(text)
+        return .Some(std.path.normalize(if named.starts_with("/") { named } else { child(git_dir, named) }))
+    }
+    // The repository dropped its record, but Git always keeps records two levels down.
+    if present(file) == Option.Some(false) { .Some(std.path.parent(std.path.parent(git_dir) ?? "") ?? "") } else { .None }
+}
+
+/// The lenders named in `objects/info/alternates`. Relative entries start at `objects`.
+pub fn lenders(objects: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let file = child(objects, "info/alternates")
+    let .Some(text) = read_file(file) else {
+        return if present(file) == Option.Some(false) { .Some([]) } else { .None }
+    }
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if line == "" || line.starts_with("#") { continue }
+        let path = line.clone()
+        if line.starts_with("\"") {
+            if line.len() < 2 || !line.ends_with("\"") { return .None }
+            let .Some(plain) = unescape(line[1..line.len() - 1].clone()) else { return .None }
+            path = plain
+        }
+        if path.contains("�") { return .None }
+        out.push(std.path.normalize(if path.starts_with("/") { path } else { child(objects, path) }))
+    }
+    .Some(out)
+}
+
+/// Every lender of the repositories the walk found, by real path. A lender can borrow in turn from a
+/// store outside the scanned folders, so this follows each one to the end.
+pub fn follow(stores: Vec<Store>) -> Loans needs { std.sys.Fs, std.sys.Process } {
+    let out = Loans {}
+    let real: Map<str, str> = Map.new()
+    let known: Map<str, Vec<str>> = Map.new()
+    for s in stores {
+        let todo: Vec<str> = [s.objects.clone()]
+        let seen: Set<str> = Set.new()
+        while !todo.is_empty() {
+            let named = try { todo.pop()? } catch { NotFound {} => break }
+            if !real.contains(named) {
+                let at = real_path(named)
+                if at is .None && present(named) is .None { out.unread.push(named.clone()) }
+                real.insert(named.clone(), at ?? named.clone())
+            }
+            let at = real.lookup(named) ?? named.clone()
+            if !seen.insert(at.clone()) { continue }
+            out.found.push(Loan { borrower: s.borrower.clone(), lender: at.clone() })
+            if !known.contains(at) {
+                if lenders(at) is .Some(more) { known.insert(at.clone(), more) } else { out.unread.push(child(at, "info/alternates")); known.insert(at.clone(), []) }
+            }
+            for next in known.lookup(at) ?? [] { todo.push(next.clone()) }
+        }
+    }
+    out
+}
+
+/// A checkout or bare repository and the object store it reads first.
+pub struct Store { borrower: str, objects: str }
+
+/// Folders outside `path` that hold a repository reading Git objects from inside it, by the
+/// innermost target around the repository.
+pub fn borrowers(path: str, loans: Vec<Loan>, by_path: Map<str, u32>, targets: Vec<Target>) -> Vec<str> {
+    let inside = child(path, "")
+    let out: Vec<str> = []
+    for l in loans {
+        if l.lender != path && !l.lender.starts_with(inside) || l.borrower == path || l.borrower.starts_with(inside) { continue }
+        let who = if innermost(l.borrower, by_path) is .Some(id) { targets[id.to_u64()].path.clone() } else { l.borrower.clone() }
+        // A folder inside the innermost target can still be the lender's own target.
+        if who == path || path.starts_with(child(who, "")) { who = l.borrower.clone() }
+        if !out.contains(who) { out.push(who) }
+    }
+    out
+}

@@ -3,16 +3,10 @@ namespace coroner
 
 @derive(std.Json) pub struct User { pid: u64, command: str }
 
-/// Users of each target, by target number. Null when `lsof` gave nothing. Without root it sees only
-/// this user's processes.
+/// Users of each target, by target number. Null when `lsof` could not answer in full. Without root
+/// it sees only this user's processes.
 pub fn users(targets: Vec<Target>) -> Option<Vec<Vec<User>>> needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/sbin/lsof")
-    for a in ["-nP", "-w", "-F", "pcn"] { std.sys.arg(mut cmd, a) }
-    std.sys.timeout(mut cmd, 60_000_000_000)
-    // lsof exits 1 when it could not read some process, so judge it by its output.
-    let text = try { std.sys.Process.run_status(cmd)?.stdout } catch { std.sys.IoError { .. } => return .None }
-    if text == "" { return .None }
-    .Some(assign(text, targets))
+    if tool("/usr/sbin/lsof", ["-nP", "-F", "pcn"]) is .Some(text) { assign(text, targets) } else { .None }
 }
 
 /// Target numbers by path. A root that is also a checkout keeps the checkout, which is inside it.
@@ -22,7 +16,7 @@ pub fn paths(targets: Vec<Target>) -> Map<str, u32> {
     out
 }
 
-pub fn assign(text: str, targets: Vec<Target>) -> Vec<Vec<User>> {
+pub fn assign(text: str, targets: Vec<Target>) -> Option<Vec<Vec<User>>> {
     let by_path = paths(targets)
     let out: Vec<Vec<User>> = []
     for _ in targets { out.push([]) }
@@ -33,7 +27,7 @@ pub fn assign(text: str, targets: Vec<Target>) -> Vec<Vec<User>> {
         if line.starts_with("p") { pid = std.num.parse_u64(rest) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }; command = ""; continue }
         if line.starts_with("c") { command = rest; continue }
         if !line.starts_with("n/") || command == "coroner" || command == "lsof" { continue }
-        let .Some(found) = innermost(rest, by_path) else { continue }
+        let .Some(found) = innermost(unescape(rest) ?? { return .None }, by_path) else { continue }
         let id = found
         while id != 0 {
             let i = id.to_u64()
@@ -42,7 +36,7 @@ pub fn assign(text: str, targets: Vec<Target>) -> Vec<Vec<User>> {
             id = targets[i].parent
         }
     }
-    out
+    .Some(out)
 }
 
 pub fn innermost(path: str, by_path: Map<str, u32>) -> Option<u32> {

@@ -1,0 +1,83 @@
+/// Small readers that keep "could not tell" apart from "no".
+namespace coroner
+
+/// A tool's output, or nothing if it failed, timed out or warned. A warning can mean it skipped
+/// something, and a partial answer must not look like a clean one.
+pub fn tool(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } && out.stderr == "" { .Some(out.stdout) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Drops the one newline that ends a record. A path may itself end in a space or a newline.
+pub fn record(text: str) -> str {
+    if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text.clone() }
+}
+
+/// Whether something is at `path`. Null when a folder on the way may not be read, or when the path
+/// is on a volume that is not mounted now.
+pub fn present(path: str) -> Option<bool> needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.lstat(path)?; .Some(true) } catch {
+        std.sys.IoError { kind, .. } => match kind {
+            .NotFound | .NotDir => if path.starts_with("/Volumes/") { .None } else { .Some(false) }
+            _ => .None
+        }
+    }
+}
+
+/// The file's text, with bytes that are not UTF-8 replaced.
+pub fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) } catch { std.sys.IoError { .. } => .None }
+}
+
+/// The path with every symlink resolved, or nothing if that failed.
+pub fn real_path(path: str) -> Option<str> needs { std.sys.Process } {
+    if tool("/bin/realpath", [path.clone()]) is .Some(out) { .Some(record(out)) } else { .None }
+}
+
+/// Undoes backslash escapes: Git's quoted paths use octal, `lsof` uses `\xNN`. Nothing if malformed.
+pub fn unescape(text: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = text.byte(i)
+        i += 1
+        if c != '\\' { out.push_byte(c); continue }
+        if i >= n { return .None }
+        let e = text.byte(i)
+        i += 1
+        if e >= '0' && e <= '7' {
+            if i + 2 > n { return .None }
+            let v = digit(e) * 64 + digit(text.byte(i)) * 8 + digit(text.byte(i + 1))
+            if digit(text.byte(i)) > 7 || digit(text.byte(i + 1)) > 7 || v > 255 { return .None }
+            out.push_byte(v.to_u8())
+            i += 2
+            continue
+        }
+        if e == 'x' {
+            if i + 2 > n || digit(text.byte(i)) > 15 || digit(text.byte(i + 1)) > 15 { return .None }
+            out.push_byte((digit(text.byte(i)) * 16 + digit(text.byte(i + 1))).to_u8())
+            i += 2
+            continue
+        }
+        let plain: u8 = match e { 'n' => 10, 't' => 9, 'r' => 13, 'b' => 8, 'f' => 12, 'a' => 7, 'v' => 11, '\\' => e, '"' => e, _ => return .None }
+        out.push_byte(plain)
+    }
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// The value of a hexadecimal digit, or 99.
+priv fn digit(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { (c - '0').to_u64() } else if c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else if c >= 'A' && c <= 'F' { (c - 'A').to_u64() + 10 } else { 99 }
+}
+
+/// A name with a byte that `lsof` or a lossy read does not write unambiguously.
+pub fn ambiguous(path: str) -> bool {
+    for i in 0..path.len() { if path.byte(i) < 32 || path.byte(i) == 127 { return true } }
+    path.contains("�")
+}

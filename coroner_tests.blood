@@ -58,8 +58,8 @@ test "worktrees, builds and shared files land on the right targets" {
         let made = dir.path()
         sh("cd '$made' && git init -q main && cd main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x && git worktree add -q ../tree -b topic
             cd ../tree && touch Package.swift && mkdir -p .build/checkouts/dep/.git odd/node_modules out/xcode/SourcePackages/checkouts/dep/.git && head -c 1000000 /dev/urandom > .build/lib && cp -c .build/lib keep")?
-        let roots = check_roots([made.clone()]).ok() ?? []
-        let root = roots[0].clone()
+        let root = real_path(made) ?? ""
+        let roots = [root.clone()].to_vec()
         let r = report(roots)
         assert r.targets.len() == 5 // root, main, tree, its .build and SourcePackages
         let tree = r.targets[row(r, "$root/tree")]
@@ -67,7 +67,9 @@ test "worktrees, builds and shared files land on the right targets" {
         assert r.targets[row(r, "$root/tree/out/xcode/SourcePackages")].kind == "xcode-packages"
         assert tree.kind == "worktree" && tree.owner.path == Option.Some("$root/main") && tree.owner.exists == Option.Some(true)
         assert tree.owner.branch == Option.Some("topic")
-        assert build.owner.path == Option.Some("$root/tree") && build.nested_git == 1
+        assert build.owner.path == Option.Some("$root/tree") && build.nested_git == Option.Some(1)
+        // The worktree needs its repository.
+        assert r.targets[row(r, "$root/main")].lends_to == Option.Some(["$root/tree"])
         // The build and `keep` are clones, so only the whole worktree frees them.
         assert build.apparent_bytes >= 1_000_000 && build.frees_bytes.at_most == 0
         assert tree.frees_bytes.at_least == 4096 && // its `.git` file
@@ -81,14 +83,27 @@ test "worktrees, builds and shared files land on the right targets" {
     }
 }
 
-test "only a link into worktrees/ makes a worktree" {
+test "a .git file leads to its repository" {
     provide { std.sys.MemFs } {
-        for d in ["/a", "/b", "/c"] { std.sys.Fs.make_dir_all(d)? }
+        for d in ["/a", "/b", "/c", "/r/.git/worktrees/a"] { std.sys.Fs.make_dir_all(d)? }
         std.sys.write_text("/a/.git", "gitdir: /r/.git/worktrees/a\n")?
+        std.sys.write_text("/r/.git/worktrees/a/commondir", "../..\n")?
         std.sys.write_text("/b/.git", "gitdir: ../r/.git/modules/b\n")?
         std.sys.write_text("/c/.git", "")?
-        assert linked_git_dir("/a") == Option.Some("/r/.git/worktrees/a")
-        assert linked_git_dir("/b") is .None && linked_git_dir("/c") is .None
+        assert git_link("/a") == Option.Some("/r/.git/worktrees/a") && common_dir("/r/.git/worktrees/a") == Option.Some("/r/.git")
+        assert git_link("/b") == Option.Some("/r/.git/modules/b") && git_link("/c") == Option.Some("")
+        assert git_link("/none") is .None
+    }
+}
+
+test "alternates may be quoted, and a bad entry is not an empty list" {
+    provide { std.sys.MemFs } {
+        for d in ["/q/info", "/bad/info", "/none"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/q/info/alternates", "# note\n\"/a\\303\\251 \\\\b/objects\"\n../x/objects\n")?
+        std.sys.write_text("/bad/info/alternates", "\"/a\\9\"\n")?
+        assert lenders("/q") == Option.Some(["/aé \\b/objects", "/x/objects"])
+        assert lenders("/bad") is .None
+        assert lenders("/none") == Option.Some([])
     }
 }
 
@@ -100,7 +115,8 @@ test "an unreadable folder is reported, not ignored" {
         sh("mkdir '$made/shut' && chmod 000 '$made/shut'")?
         let r = report([made.clone()])
         sh("chmod 700 '$made/shut'")?
-        assert r.gaps.unreadable == 1
+        assert r.gaps.unreadable == 1 && r.unread.len() == 1
+        assert r.targets[0].lends_to is .None && r.targets[0].nested_git is .None
     }
 }
 
@@ -127,7 +143,7 @@ test "open files count for every target around them" {
         Target { id: 4, parent: 1, kind: .Worktree, path: "/w/ab" }
     ]
     let text = "p7\ncnode\nfcwd\nn/w/a\nf3\nn/w/a/src/x\np8\ncApp\nftxt\nn/w/a/.build/debug/App\np9\nccoroner\nn/w/ab\n"
-    let u = assign(text, targets)
+    let u = assign(text, targets) ?? []
     assert u[1].len() == 2 && u[2].len() == 2 && u[3].len() == 1 && u[4].is_empty()
     assert u[3][0].pid == 8 && u[3][0].command == "App"
 }
@@ -143,15 +159,144 @@ test "Git state, tracked files and borrowed objects are reported" {
             g add .gitignore Package.swift && g add -f .build/kept && g commit -qm 2 && echo b > a && touch new
             g clone -q --bare . .build/lender && cd .. && g clone -q --shared work/.build/lender borrower && ln -s work link
             echo '$made/link/.build/lender/objects' > borrower/.git/objects/info/alternates")?
-        let roots = check_roots([made.clone()]).ok() ?? []
-        let root = roots[0].clone()
+        let root = real_path(made) ?? ""
+        let roots = [root.clone()].to_vec()
         let r = report(roots)
         let work = r.targets[row(r, "$root/work")]
         let .Some(g) = work.git else { std.test.fail_msg("no git state"); return }
         assert g.changed == 1 && g.untracked == 1 && g.unpushed == 1 && g.ignored >= 1 && g.unfinished is .None && !g.locked
         let build = r.targets[row(r, "$root/work/.build")]
         assert build.tracked_files == Option.Some(1)
-        assert build.lends_to == ["$root/borrower"] && work.lends_to == ["$root/borrower"]
-        assert r.targets[row(r, "$root/borrower")].lends_to.is_empty()
+        assert build.lends_to == Option.Some(["$root/borrower"]) && work.lends_to == Option.Some(["$root/borrower"])
+        assert r.targets[row(r, "$root/borrower")].lends_to == Option.Some([])
     }
+}
+
+/// A repository at `name` with one committed file, `data`.
+priv fn repo(root: str, name: str) -> str { "cd '$root'; git init -q $name; cd $name; echo test > data; git add data; git -c user.name=t -c user.email=t@t commit -qm 1; " }
+
+test "reading Git state never runs a filter that writes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} echo 'data filter=x' > .git/info/attributes; git config filter.x.clean \"sh -c 'touch $root/marker; cat'\"; echo tesu > data")?
+        let state = git_state("$root/r")
+        assert std.sys.Fs.exists("$root/marker")? == false
+        // The filter could not finish, so there is no clean answer.
+        if state is .Some(g) { assert g.changed == 1 }
+        sh("cd '$root/r' && git status >/dev/null")?
+        assert std.sys.Fs.exists("$root/marker")? // plain Git does run it
+    }
+}
+
+test "Git answers only for the checkout asked about" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} mkdir -p inner/.git; echo new > data")?
+        assert git_state("$root/r/inner") is .None
+        let .Some(g) = git_state("$root/r") else { std.test.fail_msg("no state"); return }
+        assert g.changed == 1
+    }
+}
+
+test "edits Git was told to ignore are counted, and warnings make the state unknown" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} git update-index --assume-unchanged data; echo unique > data")?
+        let .Some(g) = git_state("$root/r") else { std.test.fail_msg("no state"); return }
+        assert g.changed == 0 && g.unchecked == 1
+        sh("cd '$root/r'; mkdir shut; echo unique > shut/f; chmod 000 shut")?
+        let shut = git_state("$root/r")
+        sh("chmod 700 '$root/r/shut'")?
+        assert shut is .None
+    }
+}
+
+test "tracked files are found after a case-only rename" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} mkdir -p 'Some[P]kg/.build'; echo x > 'Some[P]kg/.build/critical'; git add -f .; git -c user.name=t -c user.email=t@t commit -qm 2; mv 'Some[P]kg' tmp; mv tmp 'some[p]kg'")?
+        assert tracked_files("$root/r", "$root/r/some[p]kg/.build") == Option.Some(1)
+        assert tracked_files("$root/r", "$root/r/other") == Option.Some(0)
+    }
+}
+
+test "a path that cannot be checked is not reported missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        sh("mkdir -p '$root/shut/project' && chmod 000 '$root/shut'")?
+        let hidden = present("$root/shut/project")
+        sh("chmod 700 '$root/shut'")?
+        assert hidden is .None && present("$root/shut/project") == Option.Some(true)
+        assert present("$root/gone") == Option.Some(false) && present("/Volumes/not-mounted/x") is .None
+    }
+}
+
+test "a borrower scanned without its repository still names the lender" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        // tree -> away/main -> away/middle -> lender, with away/ left out of the scan
+        sh("${repo(root, "lender")} cd ..; mkdir away; git clone -q --shared lender away/middle; git clone -q --shared away/middle away/main; cd away/main; git worktree add -q ../../tree -b t")?
+        let r = report(["$root/lender", "$root/tree"])
+        assert r.targets[row(r, "$root/lender")].lends_to == Option.Some(["$root/tree"])
+        // The object store itself can be the folder asked about.
+        let store = report(["$root/lender/.git/objects", "$root/tree"])
+        assert store.targets[row(store, "$root/lender/.git/objects")].lends_to == Option.Some(["$root/tree"])
+        sh("chmod 000 '$root/away/middle/.git/objects/info/alternates'")?
+        let shut = report(["$root/lender", "$root/tree"])
+        sh("chmod 600 '$root/away/middle/.git/objects/info/alternates'")?
+        assert shut.targets[row(shut, "$root/lender")].lends_to is .None && shut.unread.len() == 1
+    }
+}
+
+test "a build folder scanned alone keeps its kind, checkout and tracked files" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} touch Package.swift; mkdir -p .build/out; echo x > .build/out/kept; git add -f .; git -c user.name=t -c user.email=t@t commit -qm 2; git clone -q --bare . .build/dep")?
+        let r = report(["$root/r/.build"])
+        let b = r.targets[0]
+        assert b.kind == "swift-build" && b.nested_git == Option.Some(1) && b.tracked_files == Option.Some(1)
+        assert b.owner.path == Option.Some("$root/r")
+        assert report(["$root/r/.build/out"]).targets[0].tracked_files == Option.Some(1)
+    }
+}
+
+test "a bare repository owns its worktrees" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "r")} cd ..; git clone -q --bare r bare; git -C bare worktree add -q ../tree -b t")?
+        let o = linked_owner("$root/tree")
+        assert o.path == Option.Some("$root/bare") && o.exists == Option.Some(true) && o.branch == Option.Some("t")
+    }
+}
+
+test "names with odd characters keep their files, processes and spaces" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("mkdir '$root/trim' '$root/trim '")?
+        assert check_roots(["$root/trim "]).ok() == Option.Some(["$root/trim "])
+    }
+    let targets: Vec<Target> = [
+        Target { id: 0, parent: 0, kind: .Everything, path: "" }, Target { id: 1, parent: 0, kind: .Root, path: "/a\\é" }
+    ]
+    let u = assign("p7\ncnode\nn/a\\\\\\xc3\\xa9/f\n", targets) ?? []
+    assert u[1].len() == 1
+    assert ambiguous("/a\nb") && !ambiguous("/a\\é")
 }

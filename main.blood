@@ -12,15 +12,17 @@ worktree, checkout and build folder found in them, largest first.
   apparent_bytes         what du reports, counting every clone in full
   together               the same figures for deleting every folder given at once
   owner                  the repository, checkout or project, with the evidence
-  git                    changed, untracked, ignored and unpushed counts
+  git                    changed, untracked, ignored and unpushed counts, and
+                         unchecked files whose edits Git was told not to report
   tracked_files          files Git tracks inside a build folder
   lends_to               folders that break if this one goes, because they read
-                         its Git objects. Only the scanned folders are searched,
-                         so scan every folder that could borrow
+                         its Git objects. Only the scanned folders are searched
+                         for them, so scan every folder that could borrow. null
+                         if none was found but something in `unread` could be one
   in_use_by              this user's processes with files open there
-  gaps                   what could not be read
+  gaps, unread           what could not be read, by count and by path
 
-null means unknown. An empty in_use_by does not mean the task has finished, and
+null means unknown: find out another way, or keep the folder. An empty in_use_by does not mean the task has finished, and
 no result means a folder is safe to delete."
 
 @derive(std.Json, Copy) pub struct Frees { at_least: u64, at_most: u64 }
@@ -42,10 +44,10 @@ no result means a folder is safe to delete."
     frees_bytes: Frees
     owner: Owner
     /// Git repositories inside a generated folder. Another checkout may borrow their objects.
-    nested_git: u64
+    nested_git: Option<u64>
     /// Folders elsewhere in the scan holding a repository that breaks if this folder goes, because
     /// it reads Git objects from here. Repositories outside the scanned folders are not known.
-    lends_to: Vec<str>
+    lends_to: Option<Vec<str>>
     /// For a worktree or checkout. Null when Git could not say.
     git: Option<GitState>
     /// For a generated folder inside a checkout: files Git tracks there.
@@ -64,6 +66,9 @@ no result means a folder is safe to delete."
     gaps: Gaps
     /// Local snapshots keep deleted blocks until they expire. Null when they could not be listed.
     local_snapshots: Option<u64>
+    /// What could not be read. Until these are ruled out, a folder with no known borrower has a null
+    /// `lends_to`.
+    unread: Vec<str>
     targets: Vec<Row>
 }
 
@@ -71,31 +76,22 @@ priv fn Tally.frees(t: Tally) -> Frees { Frees { at_least: t.at_least, at_most: 
 priv fn Tally.gaps(t: Tally) -> Gaps { Gaps { unreadable: t.unreadable, elsewhere: t.elsewhere } }
 
 priv fn snapshots() -> Option<u64> needs { std.sys.Process } {
-    let cmd = std.sys.command("/usr/bin/tmutil")
-    for a in ["listlocalsnapshots", "/System/Volumes/Data"] { std.sys.arg(mut cmd, a) }
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        if !(out.status is .Code { code: 0 }) { return .None }
-        let n: u64 = 0
-        for line in out.stdout.lines() { if line.starts_with("com.apple.") { n += 1 } }
-        .Some(n)
-    } catch { std.sys.IoError { .. } => .None }
+    let .Some(text) = tool("/usr/bin/tmutil", ["listlocalsnapshots", "/System/Volumes/Data"]) else { return .None }
+    let n: u64 = 0
+    for line in text.lines() { if line.starts_with("com.apple.") { n += 1 } }
+    .Some(n)
 }
 
-/// Folders outside `path` with a repository that borrows Git objects from inside it, by the
-/// innermost target around the repository.
-pub fn borrowers(path: str, loans: Vec<Loan>, by_path: Map<str, u32>, targets: Vec<Target>) -> Vec<str> {
-    let inside = child(path, "")
-    let out: Vec<str> = []
-    for l in loans {
-        if !l.lender.starts_with(inside) || l.borrower == path || l.borrower.starts_with(inside) { continue }
-        let who = if innermost(l.borrower, by_path) is .Some(id) { targets[id.to_u64()].path.clone() } else { l.borrower.clone() }
-        if !out.contains(who) { out.push(who) }
-    }
-    out
+/// No borrower found is only an answer when everything could be read.
+priv fn lent(found: Vec<str>, unread: Vec<str>) -> Option<Vec<str>> {
+    if found.is_empty() && !unread.is_empty() { .None } else { .Some(found.clone()) }
 }
 
-pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs } {
+priv fn known_users(found: Vec<User>, path: str) -> Option<Vec<User>> {
+    if found.is_empty() && ambiguous(path) { .None } else { .Some(found.clone()) }
+}
+
+pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let c = census(roots)
     let by_hash: Map<str, str> = Map.new()
     for p in c.projects {
@@ -103,7 +99,9 @@ pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, F
         // Xcode shortens /private/tmp, /private/var and /private/etc before it hashes a path.
         if p.starts_with("/private/") { by_hash.insert(path_hash(p[8..p.len()].clone()), p.clone()) }
     }
-    let loans = resolve(c.loans)
+    let loans = follow(c.stores)
+    let unread = c.unread.clone()
+    for u in loans.unread { unread.push(u.clone()) }
     let by_path = paths(c.targets)
     let using = users(c.targets)
     let rows: Vec<Row> = []
@@ -116,40 +114,19 @@ pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, F
             path: t.path.clone(), kind: t.kind.label()
             inside: if t.parent == 0 || up.path == t.path { .None } else { .Some(up.path.clone()) }
             files: sum.files, apparent_bytes: sum.apparent, frees_bytes: sum.frees()
-            owner: owner_of(t, c.targets, by_hash), nested_git: sum.nested_git, gaps: sum.gaps()
-            lends_to: borrowers(t.path, loans, by_path, c.targets)
+            owner: owner_of(t, by_hash), nested_git: if sum.unreadable > 0 && sum.nested_git == 0 { .None } else { .Some(sum.nested_git) }, gaps: sum.gaps()
+            lends_to: lent(borrowers(t.path, loans.found, by_path, c.targets), unread)
             git: if t.kind.has_git() { git_state(t.path) } else { .None }
-            tracked_files: if t.kind.generated() && up.kind.has_git() { tracked_files(up.path, t.path) } else { .None }
-            in_use_by: if using is .Some(all) { .Some(all[t.id.to_u64()].clone()) } else { .None }
+            tracked_files: if t.kind.generated() && t.checkout != "" { tracked_files(t.checkout, t.path) } else { .None }
+            in_use_by: if using is .Some(all) { known_users(all[t.id.to_u64()], t.path) } else { .None }
         })
     }
     rows.sort_by { (a: Row, b: Row) -> Ordering => b.frees_bytes.at_most.cmp(a.frees_bytes.at_most) }
     let all: view Tally = c.tallies[0]
     Report {
         version: 1, roots: roots.clone(), together: all.frees(), apparent_bytes: all.apparent
-        gaps: all.gaps(), local_snapshots: snapshots(), targets: rows
+        gaps: all.gaps(), local_snapshots: snapshots(), unread, targets: rows
     }
-}
-
-/// The path with every symlink resolved, or nothing if it does not exist.
-priv fn real_path(path: str) -> Option<str> needs { std.sys.Process } {
-    let cmd = std.sys.command("/bin/realpath")
-    std.sys.arg(mut cmd, path)
-    try {
-        let out = std.sys.Process.run_status(cmd)?
-        if out.status is .Code { code: 0 } { .Some(out.stdout.trim()) } else { .None }
-    } catch { std.sys.IoError { .. } => .None }
-}
-
-/// Lenders by their real path, because an entry may go through a symlink.
-priv fn resolve(loans: Vec<Loan>) -> Vec<Loan> needs { std.sys.Process } {
-    let real: Map<str, str> = Map.new()
-    let out: Vec<Loan> = []
-    for l in loans {
-        if !real.contains(l.lender) { real.insert(l.lender.clone(), real_path(l.lender) ?? l.lender.clone()) }
-        out.push(Loan { borrower: l.borrower.clone(), lender: real.lookup(l.lender) ?? l.lender.clone() })
-    }
-    out
 }
 
 /// The real path of every argument. Overlapping roots would count the same files twice.
