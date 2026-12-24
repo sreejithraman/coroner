@@ -1,0 +1,154 @@
+namespace coroner
+
+priv fn sh(script: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-ec", script.clone()] { std.sys.arg(mut cmd, a) }
+    let out = std.sys.Process.run_status(cmd)?
+    assert out.status is .Code { code: 0 }
+}
+
+priv fn row(r: Report, path: str) -> u64 {
+    for i in 0..r.targets.len() { if r.targets[i].path == path { return i } }
+    r.targets.len()
+}
+
+priv fn tally(files: Vec<Shared>) -> Tally { let t = Tally {}; t.add_shared(files); t }
+
+test "a hard link frees its blocks only when every name goes" {
+    let one = Shared { ino: 1, links: 2, allocated: 100, private: 100, clone_id: 1, clones: 1 }
+    let half = tally([one])
+    assert half.apparent == 100 && half.at_least == 0 && half.at_most == 0
+    let both = tally([one, one])
+    assert both.apparent == 100 && both.at_least == 100 && both.at_most == 100
+}
+
+test "clones free their shared blocks only when the last one goes" {
+    let a = Shared { ino: 1, links: 1, allocated: 100, private: 0, clone_id: 1, clones: 2 }
+    let b = Shared { ino: 2, ..a }
+    let one = tally([a])
+    assert one.apparent == 100 && one.at_least == 0 && one.at_most == 0
+    let both = tally([a, b])
+    assert both.apparent == 200 && both.at_least == 0 && both.at_most == 100
+}
+
+test "a clone that changed gives a range" {
+    let t = tally([Shared { ino: 1, links: 1, allocated: 100, private: 25, clone_id: 1, clones: 1 }])
+    assert t.at_least == 25 && t.at_most == 100
+}
+
+test "the path hash matches Xcode's" {
+    // Folder names xcodebuild 27 made for a project and for a Swift package.
+    assert path_hash("/tmp/coroner-fixture/Fixture.xcodeproj") == "blbphiqsrowxvgavoyaacpcmhdwu"
+    assert path_hash("/Users/sree/coroner-fixture-pkg") == "bvpqvqzrfucobecjbikglwkivehs"
+}
+
+test "a generated folder needs the file that rebuilds it" {
+    let beside: Set<str> = Set.new()
+    assert generated_kind("node_modules", "app", beside) is .None
+    beside.insert("package.json")
+    assert generated_kind("node_modules", "app", beside) == Option.Some(Kind.NodeModules)
+    assert generated_kind(".build", "app", beside) is .None
+    assert generated_kind("App-abc", "DerivedData", beside) == Option.Some(Kind.DerivedData)
+}
+
+test "worktrees, builds and shared files land on the right targets" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = dir.path()
+        sh("cd '$made' && git init -q main && cd main && git -c user.name=t -c user.email=t@t commit -q --allow-empty -m x && git worktree add -q ../tree -b topic
+            cd ../tree && touch Package.swift && mkdir -p .build/checkouts/dep/.git odd/node_modules out/xcode/SourcePackages/checkouts/dep/.git && head -c 1000000 /dev/urandom > .build/lib && cp -c .build/lib keep")?
+        let roots = check_roots([made.clone()]).ok() ?? []
+        let root = roots[0].clone()
+        let r = report(roots)
+        assert r.targets.len() == 5 // root, main, tree, its .build and SourcePackages
+        let tree = r.targets[row(r, "$root/tree")]
+        let build = r.targets[row(r, "$root/tree/.build")]
+        assert r.targets[row(r, "$root/tree/out/xcode/SourcePackages")].kind == "xcode-packages"
+        assert tree.kind == "worktree" && tree.owner.path == Option.Some("$root/main") && tree.owner.exists == Option.Some(true)
+        assert tree.owner.branch == Option.Some("topic")
+        assert build.owner.path == Option.Some("$root/tree") && build.nested_git == 1
+        // The build and `keep` are clones, so only the whole worktree frees them.
+        assert build.apparent_bytes >= 1_000_000 && build.frees_bytes.at_most == 0
+        assert tree.frees_bytes.at_least == 4096 && // its `.git` file
+            tree.frees_bytes.at_most >= 1_000_000
+        sh("rm -rf '$root/main'")?
+        let after = report([root.clone()])
+        assert after.targets[row(after, "$root/tree")].owner.exists == Option.Some(false)
+    }
+}
+
+test "only a link into worktrees/ makes a worktree" {
+    provide { std.sys.MemFs } {
+        for d in ["/a", "/b", "/c"] { std.sys.Fs.make_dir_all(d)? }
+        std.sys.write_text("/a/.git", "gitdir: /r/.git/worktrees/a\n")?
+        std.sys.write_text("/b/.git", "gitdir: ../r/.git/modules/b\n")?
+        std.sys.write_text("/c/.git", "")?
+        assert linked_git_dir("/a") == Option.Some("/r/.git/worktrees/a")
+        assert linked_git_dir("/b") is .None && linked_git_dir("/c") is .None
+    }
+}
+
+test "an unreadable folder is reported, not ignored" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = dir.path()
+        sh("mkdir '$made/shut' && chmod 000 '$made/shut'")?
+        let r = report([made.clone()])
+        sh("chmod 700 '$made/shut'")?
+        assert r.gaps.unreadable == 1
+    }
+}
+
+test "roots may not overlap" {
+    provide { std.sys.Host } {
+        assert check_roots(["/usr", "/usr/lib"]).is_err()
+        assert check_roots(["/usr/bin", "/usr/lib"]).is_ok()
+        assert check_roots(["/no/such/folder"]).is_err()
+    }
+}
+
+test "Xcode build folders are known by their contents" {
+    let names: Set<str> = Set.new()
+    names.insert("Build")
+    assert !xcode_layout(names)
+    names.insert("SourcePackages")
+    assert xcode_layout(names)
+}
+
+test "open files count for every target around them" {
+    let targets: Vec<Target> = [
+        Target { id: 0, parent: 0, kind: .Everything, path: "" }, Target { id: 1, parent: 0, kind: .Root, path: "/w" }
+        Target { id: 2, parent: 1, kind: .Worktree, path: "/w/a" }, Target { id: 3, parent: 2, kind: .SwiftBuild, path: "/w/a/.build" }
+        Target { id: 4, parent: 1, kind: .Worktree, path: "/w/ab" }
+    ]
+    let text = "p7\ncnode\nfcwd\nn/w/a\nf3\nn/w/a/src/x\np8\ncApp\nftxt\nn/w/a/.build/debug/App\np9\nccoroner\nn/w/ab\n"
+    let u = assign(text, targets)
+    assert u[1].len() == 2 && u[2].len() == 2 && u[3].len() == 1 && u[4].is_empty()
+    assert u[3][0].pid == 8 && u[3][0].command == "App"
+}
+
+test "Git state, tracked files and borrowed objects are reported" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let made = dir.path()
+        sh("cd '$made'; g() { git -c user.name=t -c user.email=t@t \"$@\"; }
+            g init -q far && (cd far && echo a > a && g add a && g commit -qm 1)
+            g clone -q far work && cd work && printf '.build\\nsecret\\n' > .gitignore && touch Package.swift && mkdir .build && touch .build/kept secret
+            g add .gitignore Package.swift && g add -f .build/kept && g commit -qm 2 && echo b > a && touch new
+            g clone -q --bare . .build/lender && cd .. && g clone -q --shared work/.build/lender borrower && ln -s work link
+            echo '$made/link/.build/lender/objects' > borrower/.git/objects/info/alternates")?
+        let roots = check_roots([made.clone()]).ok() ?? []
+        let root = roots[0].clone()
+        let r = report(roots)
+        let work = r.targets[row(r, "$root/work")]
+        let .Some(g) = work.git else { std.test.fail_msg("no git state"); return }
+        assert g.changed == 1 && g.untracked == 1 && g.unpushed == 1 && g.ignored >= 1 && g.unfinished is .None && !g.locked
+        let build = r.targets[row(r, "$root/work/.build")]
+        assert build.tracked_files == Option.Some(1)
+        assert build.lends_to == ["$root/borrower"] && work.lends_to == ["$root/borrower"]
+        assert r.targets[row(r, "$root/borrower")].lends_to.is_empty()
+    }
+}

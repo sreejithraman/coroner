@@ -1,0 +1,7 @@
+Package {
+    name: "coroner"
+    version: "0.1.0"
+    entry: "coroner.main"
+    toolchain: "0.0.22"
+    ffi: Ffi { symbols: ["getattrlistbulk"] }
+}

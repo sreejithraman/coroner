@@ -1,0 +1,94 @@
+/// Finds what a target belongs to, and says how it knows.
+namespace coroner
+
+@derive(std.Json) pub struct Owner {
+    /// The project, repository or worktree. Null when nothing on disk names it.
+    path: Option<str> = .None
+    /// Whether that path is still there or, for a worktree, whether its repository still lists it.
+    exists: Option<bool> = .None
+    /// "gitdir", "info.plist", "path-hash", "enclosing-folder" or "unknown".
+    evidence: str = "unknown"
+    branch: Option<str> = .None
+}
+
+priv fn known(path: str, evidence: str) -> Owner needs { std.sys.Fs } {
+    Owner { path: .Some(path.clone()), exists: .Some(std.sys.Fs.exists(path) ?? false), evidence: evidence.clone() }
+}
+
+priv fn read_line(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None }
+    .Some(text.trim())
+}
+
+priv fn branch_of(git_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(head) = read_line(child(git_dir, "HEAD")) else { return .None }
+    let prefix = "ref: refs/heads/"
+    if head.starts_with(prefix) { .Some(head[prefix.len()..head.len()].clone()) } else { .None }
+}
+
+/// Where a linked worktree's `.git` file points: `<repository>/.git/worktrees/<name>`. Submodules
+/// point into `modules` instead, and some caches hold an empty `.git` file.
+pub fn linked_git_dir(path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(line) = read_line(child(path, ".git")) else { return .None }
+    if !line.starts_with("gitdir: ") { return .None }
+    let named = line[8..line.len()].clone()
+    let git_dir = std.path.normalize(if named.starts_with("/") { named.clone() } else { child(path, named) })
+    if last_name(std.path.parent(git_dir) ?? "") == "worktrees" { .Some(git_dir) } else { .None }
+}
+
+pub fn worktree_owner(path: str) -> Owner needs { std.sys.Fs } {
+    let .Some(git_dir) = linked_git_dir(path) else { return Owner {} }
+    let cut = git_dir.find("/.git/") ?? git_dir.len()
+    let o = known(git_dir[0..cut].clone(), "gitdir")
+    // The repository can outlive its record of this worktree.
+    o.exists = .Some(std.sys.Fs.exists(git_dir) ?? false)
+    o.branch = branch_of(git_dir)
+    o
+}
+
+/// The suffix Xcode gives the DerivedData folder of the project at `path`: its MD5 as two
+/// big-endian words, each written as 14 letters in base 26.
+pub fn path_hash(path: str) -> str {
+    let sum = std.crypto.md5(std.bytes.of_str(path))
+    let out = std.bytes.Bytes.new()
+    for half in 0..2u64 {
+        let v: u64 = 0
+        for i in 0..8u64 { v = v << 8 | sum[half * 8 + i].to_u64() }
+        let letters: Vec<u8> = []
+        for _ in 0..14u64 { letters.push('a' + (v % 26).to_u8()); v = v / 26 }
+        letters.reverse()
+        out.push_bytes(letters)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn plist_path(folder: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let plist = child(folder, "info.plist")
+    if !(std.sys.Fs.exists(plist) ?? false) { return .None }
+    let cmd = std.sys.command("/usr/bin/plutil")
+    for a in ["-extract", "WorkspacePath", "raw", "-o", "-", plist] { std.sys.arg(mut cmd, a) }
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        if out.status is .Code { code: 0 } { .Some(out.stdout.trim()) } else { .None }
+    } catch { std.sys.IoError { .. } => .None }
+}
+
+pub fn owner_of(t: Target, targets: Vec<Target>, by_hash: Map<str, str>) -> Owner needs { std.sys.Process, std.sys.Fs } {
+    match t.kind {
+        .Everything | .Root => Owner {}
+        .Checkout => { let o = known(t.path, "gitdir"); o.branch = branch_of(child(t.path, ".git")); o }
+        .Worktree => worktree_owner(t.path)
+        .DerivedData => {
+            if plist_path(t.path) is .Some(path) { return known(path, "info.plist") }
+            let parts = last_name(t.path).split("-")
+            if by_hash.lookup(parts[parts.len() - 1]) is .Some(path) { return known(path, "path-hash") }
+            enclosing(t, targets)
+        }
+        _ => enclosing(t, targets)
+    }
+}
+
+priv fn enclosing(t: Target, targets: Vec<Target>) -> Owner needs { std.sys.Fs } {
+    let up = targets[t.parent.to_u64()]
+    if up.kind.has_git() { known(up.path, "enclosing-folder") } else { Owner {} }
+}

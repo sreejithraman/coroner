@@ -1,0 +1,97 @@
+/// Reads the entries of a folder with the APFS sharing facts `stat` leaves out.
+namespace coroner
+
+/// What `getattrlistbulk(2)` returns for every entry, as bits of `<sys/attr.h>`.
+@repr(C) @derive(Copy) priv struct Want {
+    groups: u16 = 5
+    reserved: u16 = 0
+    /// Returned attributes, error, name, object type, flags and inode.
+    common: u32 = 0xA204_0009
+    volume: u32 = 0
+    /// Mount status.
+    dir: u32 = 0x4
+    /// Link count and allocated size.
+    file: u32 = 0x5
+    /// Private size, clone ID and clone count.
+    more: u32 = 0x1108
+}
+
+/// FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED, which `Want.more` needs.
+priv const OPTIONS: u64 = 0x21
+priv const CHUNK: u64 = 256 * 1024
+/// SF_DATALESS: the contents are in the cloud, and listing such a folder would download it.
+priv const DATALESS: u32 = 0x4000_0000
+
+pub shareable extern service Folder {
+    priv fn read_some(fd: i32, mut want: Want, mut out: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+pub struct Entry {
+    name: str = ""
+    /// The entry's attributes could not be read.
+    failed: bool = false
+    dir: bool = false
+    /// Another volume is mounted here, or the contents are not on this disk.
+    elsewhere: bool = false
+    ino: u64 = 0
+    links: u32 = 1
+    allocated: u64 = 0
+    /// Bytes no other file shares.
+    private: u64 = 0
+    clone_id: u64 = 0
+    clones: u32 = 1
+}
+
+priv fn u32_at(raw: [u8], mut at: u64) -> u32 { let v = std.bytes.load_u32_le(raw, at); at += 4; v }
+priv fn u64_at(raw: [u8], mut at: u64) -> u64 { let v = std.bytes.load_u64_le(raw, at); at += 8; v }
+
+/// Decodes one entry: its length, five words naming the attributes that follow, then those
+/// attributes in the order of their bits.
+priv fn entry_at(raw: [u8], start: u64) -> Entry {
+    let e = Entry {}
+    let at = start + 4
+    let common = u32_at(raw, mut at)
+    at += 4
+    let dir = u32_at(raw, mut at)
+    let file = u32_at(raw, mut at)
+    let more = u32_at(raw, mut at)
+    if (common & 0x2000_0000) != 0 { e.failed = u32_at(raw, mut at) != 0 }
+    if (common & 0x1) != 0 {
+        let from = at + std.bytes.load_u32_le(raw, at).to_u64()
+        // The length counts the NUL at the end.
+        let len = std.bytes.load_u32_le(raw, at + 4).to_u64().saturating_sub(1)
+        e.name = std.text.from_utf8_lossy(raw[from..from + len])
+        at += 8
+    }
+    if (common & 0x8) != 0 { e.dir = u32_at(raw, mut at) == 2 } else { e.failed = true }
+    if (common & 0x4_0000) != 0 { e.elsewhere = (u32_at(raw, mut at) & DATALESS) != 0 }
+    if (common & 0x200_0000) != 0 { e.ino = u64_at(raw, mut at) }
+    if (dir & 0x4) != 0 { if u32_at(raw, mut at) != 0 { e.elsewhere = true } }
+    if (file & 0x1) != 0 { e.links = u32_at(raw, mut at) }
+    if (file & 0x4) != 0 { e.allocated = u64_at(raw, mut at) }
+    // Without a private size, assume the file may share all of its blocks.
+    if (more & 0x8) != 0 { e.private = std.num.min(u64_at(raw, mut at), e.allocated) }
+    if (more & 0x100) != 0 { e.clone_id = u64_at(raw, mut at) }
+    if (more & 0x1000) != 0 { e.clones = u32_at(raw, mut at) }
+    e
+}
+
+/// Every entry of `path`, without following it if it is a symlink.
+pub fn list_folder(path: str) -> Vec<Entry> needs { std.os.Libc, Folder } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_path_bytes(std.bytes.of_str(path), false)?
+    defer std.os.DirFd.close_quiet(move dir)
+    let buf = std.bytes.Bytes.zeroed(CHUNK)
+    let out: Vec<Entry> = []
+    loop {
+        let want = Want {}
+        let n = { let into: [u8] = buf.slice_mut(0, CHUNK); Folder.read_some(dir.raw_fd(), mut want, mut into, OPTIONS)? }
+        if n <= 0 { return out }
+        let raw: [u8] = buf.view_of()
+        let at: u64 = 0
+        for _ in 0..n.to_u64() {
+            out.push(entry_at(raw, at))
+            at += std.bytes.load_u32_le(raw, at).to_u64()
+        }
+        continue()
+    }
+}

@@ -1,0 +1,57 @@
+/// Which running processes have something open in a target, or run from it.
+namespace coroner
+
+@derive(std.Json) pub struct User { pid: u64, command: str }
+
+/// Users of each target, by target number. Null when `lsof` gave nothing. Without root it sees only
+/// this user's processes.
+pub fn users(targets: Vec<Target>) -> Option<Vec<Vec<User>>> needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/sbin/lsof")
+    for a in ["-nP", "-w", "-F", "pcn"] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, 60_000_000_000)
+    // lsof exits 1 when it could not read some process, so judge it by its output.
+    let text = try { std.sys.Process.run_status(cmd)?.stdout } catch { std.sys.IoError { .. } => return .None }
+    if text == "" { return .None }
+    .Some(assign(text, targets))
+}
+
+/// Target numbers by path. A root that is also a checkout keeps the checkout, which is inside it.
+pub fn paths(targets: Vec<Target>) -> Map<str, u32> {
+    let out: Map<str, u32> = Map.new()
+    for t in targets { if t.id != 0 { out.insert(t.path.clone(), t.id) } }
+    out
+}
+
+pub fn assign(text: str, targets: Vec<Target>) -> Vec<Vec<User>> {
+    let by_path = paths(targets)
+    let out: Vec<Vec<User>> = []
+    for _ in targets { out.push([]) }
+    let (pid, command) = (0u64, "")
+    for line in text.lines() {
+        if line == "" { continue }
+        let rest = line[1..line.len()].clone()
+        if line.starts_with("p") { pid = std.num.parse_u64(rest) catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 }; command = ""; continue }
+        if line.starts_with("c") { command = rest; continue }
+        if !line.starts_with("n/") || command == "coroner" || command == "lsof" { continue }
+        let .Some(found) = innermost(rest, by_path) else { continue }
+        let id = found
+        while id != 0 {
+            let i = id.to_u64()
+            let last = out[i].len()
+            if last == 0 || out[i][last - 1].pid != pid { out[i].push(User { pid, command: command.clone() }) }
+            id = targets[i].parent
+        }
+    }
+    out
+}
+
+pub fn innermost(path: str, by_path: Map<str, u32>) -> Option<u32> {
+    let at = path.clone()
+    loop {
+        if by_path.lookup(at) is .Some(id) { return .Some(id) }
+        let up = std.path.parent(at) ?? ""
+        if up == "" || up == at { return .None }
+        at = up
+        continue()
+    }
+}

@@ -1,0 +1,56 @@
+/// Works out how much space deleting a set of files would really free.
+namespace coroner
+
+/// A file whose blocks another name or another file may also hold.
+@derive(Copy) pub struct Shared {
+    ino: u64
+    links: u32
+    allocated: u64
+    private: u64
+    clone_id: u64
+    clones: u32
+}
+
+pub fn Entry.shares(e: Entry) -> bool { e.links > 1 || e.clones > 1 || e.private < e.allocated }
+
+/// Totals for a target and everything below it.
+@derive(Copy) pub struct Tally {
+    files: u64 = 0
+    /// What `du` reports: every clone in full, every hard link once.
+    apparent: u64 = 0
+    at_least: u64 = 0
+    at_most: u64 = 0
+    unreadable: u64 = 0
+    elsewhere: u64 = 0
+    nested_git: u64 = 0
+}
+
+@derive(Copy) priv struct Seen { file: Shared, names: u32 }
+@derive(Copy) priv struct Group { count: u32 = 0, private: u64 = 0, allocated: u64 = 0 }
+
+/// Adds the shared files to `t`. Deleting one name of a hard-linked file frees nothing, and blocks
+/// that clones share go only with the last clone. A clone that has since changed says that it
+/// shares blocks but not with whom, so those blocks count in `at_most` only.
+pub fn Tally.add_shared(mut t: Tally, files: Vec<Shared>) {
+    let by_ino: Map<u64, Seen> = Map.new()
+    for f in files {
+        let names = if by_ino.get_view(f.ino) is .Some(s) { s.names + 1 } else { 1 }
+        by_ino.insert(f.ino, Seen { file: f, names })
+    }
+    let by_clone: Map<u64, Group> = Map.new()
+    for s in by_ino.values_view() {
+        let f = s.file
+        t.apparent += f.allocated
+        if s.names < f.links { continue }
+        t.at_least += f.private
+        if f.clones <= 1 { t.at_most += f.allocated; continue }
+        let g = by_clone.lookup(f.clone_id) ?? Group {}
+        g.count += 1
+        g.private += f.private
+        g.allocated = std.num.max(g.allocated, f.allocated)
+        by_clone.insert(f.clone_id, g)
+        // Every group member has the same count, so the last one to arrive completes it.
+        if g.count == f.clones { t.at_most += std.num.max(g.allocated, g.private) - g.private }
+        t.at_most += f.private
+    }
+}
