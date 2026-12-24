@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" role="img" aria-labelledby="t d"><title id="t">What du says, and what came back</title><desc id="d">An ordinary folder: du says 9 MB, deleting it freed 9 MB, coroner predicted 9 MB; One of two clones: du says 10 MB, deleting it freed 0 MB, coroner predicted 0 MB; Both clones: du says 22 MB, deleting it freed 11 MB, coroner predicted 0 to 11 MB; One of two hard links: du says 12 MB, deleting it freed 0 MB, coroner predicted 0 MB; A clone that has since changed: du says 13 MB, deleting it freed 3 MB, coroner predicted 3 to 13 MB</desc>
+<rect width="960" height="470" rx="12" fill="#0b0708"/>
+<text x="40" y="54" fill="#efe6dc" font-family="Georgia,Times New Roman,serif" font-size="28">What du says, and what came back</text>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14"><rect x="40" y="78" width="14" height="10" rx="2" fill="#8d8480"/><text x="62" y="88" fill="#b9afa8">du says</text><rect x="140" y="78" width="14" height="10" rx="2" fill="#dc1f3a"/><text x="162" y="88" fill="#b9afa8">really freed</text><text x="920" y="88" text-anchor="end" fill="#b9afa8">coroner predicted</text></g>
+<line x1="300" y1="108" x2="300" y2="420" stroke="#4a3f3d"/>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="15"><text x="284" y="143" text-anchor="end" fill="#efe6dc">An ordinary folder</text>
+<path d="M300 120h139.2a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#8d8480"/>
+<text x="451" y="133" fill="#b9afa8" font-size="13">9</text>
+<path d="M300 138h139.2a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#dc1f3a"/>
+<text x="451" y="151" fill="#efe6dc" font-size="13" font-weight="600">9</text>
+<text x="920" y="143" text-anchor="end" fill="#efe6dc">9 MB</text></g>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="15"><text x="284" y="203" text-anchor="end" fill="#efe6dc">One of two clones</text>
+<path d="M300 180h155.1a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#8d8480"/>
+<text x="467" y="193" fill="#b9afa8" font-size="13">10</text>
+<text x="308" y="211" fill="#efe6dc" font-size="13" font-weight="600">0</text>
+<text x="920" y="203" text-anchor="end" fill="#efe6dc">0 MB</text></g>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="15"><text x="284" y="263" text-anchor="end" fill="#efe6dc">Both clones</text>
+<path d="M300 240h346.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#8d8480"/>
+<text x="658" y="253" fill="#b9afa8" font-size="13">22</text>
+<path d="M300 258h171.0a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#dc1f3a"/>
+<text x="483" y="271" fill="#efe6dc" font-size="13" font-weight="600">11</text>
+<text x="920" y="263" text-anchor="end" fill="#efe6dc">0 to 11 MB</text></g>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="15"><text x="284" y="323" text-anchor="end" fill="#efe6dc">One of two hard links</text>
+<path d="M300 300h186.9a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#8d8480"/>
+<text x="499" y="313" fill="#b9afa8" font-size="13">12</text>
+<text x="308" y="331" fill="#efe6dc" font-size="13" font-weight="600">0</text>
+<text x="920" y="323" text-anchor="end" fill="#efe6dc">0 MB</text></g>
+<g font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="15"><text x="284" y="383" text-anchor="end" fill="#efe6dc">A clone that has since changed</text>
+<path d="M300 360h202.8a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#8d8480"/>
+<text x="515" y="373" fill="#b9afa8" font-size="13">13</text>
+<path d="M300 378h43.7a4 4 0 0 1 4 4v8a4 4 0 0 1 -4 4H300z" fill="#dc1f3a"/>
+<text x="356" y="391" fill="#efe6dc" font-size="13" font-weight="600">3</text>
+<text x="920" y="383" text-anchor="end" fill="#efe6dc">3 to 13 MB</text></g>
+<text x="40" y="446" fill="#b9afa8" font-size="13" font-family="ui-sans-serif,-apple-system,Segoe UI,Helvetica,Arial,sans-serif">MB. Measured by deleting test folders on a scratch APFS volume: tests/freed.py</text></svg>

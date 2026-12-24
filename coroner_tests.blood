@@ -39,7 +39,7 @@ test "a clone that changed gives a range" {
 test "the path hash matches Xcode's" {
     // Folder names xcodebuild 27 made for a project and for a Swift package.
     assert path_hash("/tmp/coroner-fixture/Fixture.xcodeproj") == "blbphiqsrowxvgavoyaacpcmhdwu"
-    assert path_hash("/Users/sree/coroner-fixture-pkg") == "bvpqvqzrfucobecjbikglwkivehs"
+    assert path_hash("/Users/Shared/coroner-fixture-pkg") == "gjtqpywbcjkscegyyqbjjkitivrs"
 }
 
 test "a generated folder needs the file that rebuilds it" {
