@@ -211,6 +211,10 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     }
     let (target, kind, checkout) = (job.target, job.kind, job.checkout.clone())
     let bare = names.contains("HEAD") && names.contains("objects") && names.contains("refs") && last_name(job.path) != ".git" && !job.in_git
+    // By name as well as by its alternates below, because `objects` can be a symlink.
+    if names.contains("HEAD") && names.contains("objects") && names.contains("refs") {
+        out.stores.push(Store { borrower: job.path.clone(), objects: child(job.path, "objects") })
+    }
     // Any store that borrows, including those of submodules inside a Git directory.
     if names.contains("alternates") && job.path.ends_with("/objects/info") {
         let objects = std.path.parent(job.path) ?? ""

@@ -322,3 +322,14 @@ test "submodules and folders named modules are not skipped" {
         assert gone.targets[row(gone, "$root/lender")].lends_to == Option.Some(["$root/top"])
     }
 }
+
+test "a bare repository whose object store is a symlink still borrows" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "lender")} cd ..; git clone -q --bare --shared lender bare; mv bare/objects bare/store; ln -s store bare/objects; git -C bare cat-file -e HEAD:data")?
+        let r = report(["$root/lender", "$root/bare"])
+        assert r.targets[row(r, "$root/lender")].lends_to == Option.Some(["$root/bare"])
+    }
+}
