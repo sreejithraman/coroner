@@ -108,16 +108,18 @@ pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, F
     let using = users(c.targets)
     let rows: Vec<Row> = []
     for t in c.targets {
-        if t.kind == .Everything { continue }
+        // A folder given on the command line may also be a checkout or a build. Keep that row only.
+        if t.kind == .Everything || t.kind == .Root && by_path.lookup(t.path) != Option.Some(t.id) { continue }
+        let up: view Target = c.targets[t.parent.to_u64()]
         let sum: view Tally = c.tallies[t.id.to_u64()]
         rows.push(Row {
             path: t.path.clone(), kind: t.kind.label()
-            inside: if t.parent == 0 { .None } else { .Some(c.targets[t.parent.to_u64()].path.clone()) }
+            inside: if t.parent == 0 || up.path == t.path { .None } else { .Some(up.path.clone()) }
             files: sum.files, apparent_bytes: sum.apparent, frees_bytes: sum.frees()
             owner: owner_of(t, c.targets, by_hash), nested_git: sum.nested_git, gaps: sum.gaps()
             lends_to: borrowers(t.path, loans, by_path, c.targets)
             git: if t.kind.has_git() { git_state(t.path) } else { .None }
-            tracked_files: if t.kind.generated() && c.targets[t.parent.to_u64()].kind.has_git() { tracked_files(c.targets[t.parent.to_u64()].path, t.path) } else { .None }
+            tracked_files: if t.kind.generated() && up.kind.has_git() { tracked_files(up.path, t.path) } else { .None }
             in_use_by: if using is .Some(all) { .Some(all[t.id.to_u64()].clone()) } else { .None }
         })
     }

@@ -72,6 +72,9 @@ test "worktrees, builds and shared files land on the right targets" {
         assert build.apparent_bytes >= 1_000_000 && build.frees_bytes.at_most == 0
         assert tree.frees_bytes.at_least == 4096 && // its `.git` file
             tree.frees_bytes.at_most >= 1_000_000
+        let alone = report(["$root/tree"])
+        assert alone.targets[row(alone, "$root/tree")].kind == "worktree" && alone.targets.len() == 3
+        assert alone.targets[row(alone, "$root/tree")].inside is .None
         sh("rm -rf '$root/main'")?
         let after = report([root.clone()])
         assert after.targets[row(after, "$root/tree")].owner.exists == Option.Some(false)
