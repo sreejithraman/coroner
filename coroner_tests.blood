@@ -87,7 +87,7 @@ test "a .git file leads to its repository" {
     provide { std.sys.MemFs } {
         for d in ["/a", "/b", "/c", "/r/.git/worktrees/a"] { std.sys.Fs.make_dir_all(d)? }
         std.sys.write_text("/a/.git", "gitdir: /r/.git/worktrees/a\n")?
-        std.sys.write_text("/r/.git/worktrees/a/commondir", "../..\n")?
+        std.sys.write_text("/r/.git/worktrees/a/commondir", "../..\r\n")?
         std.sys.write_text("/b/.git", "gitdir: ../r/.git/modules/b\n")?
         std.sys.write_text("/c/.git", "")?
         assert git_link("/a") == Option.Some("/r/.git/worktrees/a") && common_dir("/r/.git/worktrees/a") == Option.Some("/r/.git")
@@ -224,7 +224,10 @@ test "tracked files are found after a case-only rename" {
         let root = real_path(dir.path()) ?? ""
         sh("${repo(root, "r")} mkdir -p 'Some[P]kg/.build'; echo x > 'Some[P]kg/.build/critical'; git add -f .; git -c user.name=t -c user.email=t@t commit -qm 2; mv 'Some[P]kg' tmp; mv tmp 'some[p]kg'")?
         assert tracked_files("$root/r", "$root/r/some[p]kg/.build") == Option.Some(1)
+        sh("cd '$root/r'; mkdir other")?
         assert tracked_files("$root/r", "$root/r/other") == Option.Some(0)
+        sh("cd '$root/r'; mkdir École; echo x > École/kept; git add École; mv École tmp; mv tmp école")?
+        assert tracked_files("$root/r", "$root/r/école") == Option.Some(1)
     }
 }
 
@@ -299,4 +302,23 @@ test "names with odd characters keep their files, processes and spaces" {
     let u = assign("p7\ncnode\nn/a\\\\\\xc3\\xa9/f\n", targets) ?? []
     assert u[1].len() == 1
     assert ambiguous("/a\nb") && !ambiguous("/a\\é")
+}
+
+test "submodules and folders named modules are not skipped" {
+    provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = real_path(dir.path()) ?? ""
+        sh("${repo(root, "lender")} ${repo(root, "top")} git -c protocol.file.allow=always submodule add -q --reference '$root/lender' '$root/lender' sub; git -c user.name=t -c user.email=t@t commit -qm 2
+            mkdir '$root/modules'; ${repo("$root/modules", "own")} touch Package.swift; mkdir .build; echo x > .build/kept; git add -f .; echo y > .build/kept")?
+        let r = report([root.clone()])
+        assert r.targets[row(r, "$root/top/sub")].git.is_some()
+        let own = r.targets[row(r, "$root/modules/own")]
+        assert own.kind == "checkout" && (if own.git is .Some(g) { g.changed > 0 } else { false })
+        assert r.targets[row(r, "$root/modules/own/.build")].tracked_files == Option.Some(1)
+        // The store outlives the submodule's own folder.
+        sh("cd '$root/top' && git submodule -q deinit -f sub")?
+        let gone = report([root.clone()])
+        assert gone.targets[row(gone, "$root/lender")].lends_to == Option.Some(["$root/top"])
+    }
 }

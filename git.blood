@@ -63,13 +63,38 @@ pub fn git_state(path: str) -> Option<GitState> needs { std.sys.Process, std.sys
 }
 
 /// Files under `path` that the checkout around it tracks, so a build cannot bring them back. The
-/// index keeps the spelling a folder had when it was added, so this ignores case.
-pub fn tracked_files(checkout: str, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Env } {
+/// index keeps the spelling a folder had when it was added, so this compares the folders themselves.
+pub fn tracked_files(checkout: str, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let inside = child(checkout, "")
     if !path.starts_with(inside) || !is_checkout(checkout) { return .None }
-    let below = path[inside.len()..path.len()].clone()
-    let .Some(list) = git(checkout, ["ls-files", "--", ":(top,literal,icase)$below"]) else { return .None }
+    let depth = path[inside.len()..path.len()].clone().split("/").len()
+    let .Some(list) = git(checkout, ["ls-files", "-z"]) else { return .None }
+    let .Some(want) = file_id(path) else { return .None }
+    let same: Map<str, bool> = Map.new()
     let n: u64 = 0
-    for line in list.lines() { if line != "" { n += 1 } }
+    for name in list.split("\0") {
+        let .Some(folder) = first_parts(name, depth) else { continue }
+        if !same.contains(folder) {
+            let at = child(checkout, folder)
+            let .Some(there) = present(at) else { return .None }
+            same.insert(folder.clone(), there && file_id(at) == Option.Some(want))
+        }
+        if same.lookup(folder) ?? false { n += 1 }
+    }
     .Some(n)
+}
+
+/// The first `count` parts of a path that has more than that.
+priv fn first_parts(path: str, count: u64) -> Option<str> {
+    let left = count
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        left -= 1
+        if left == 0 { return .Some(path[0..i].clone()) }
+    }
+    .None
+}
+
+priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.lstat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
 }

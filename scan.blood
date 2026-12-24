@@ -211,13 +211,17 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     }
     let (target, kind, checkout) = (job.target, job.kind, job.checkout.clone())
     let bare = names.contains("HEAD") && names.contains("objects") && names.contains("refs") && last_name(job.path) != ".git" && !job.in_git
-    if bare { out.stores.push(Store { borrower: job.path.clone(), objects: child(job.path, "objects") }) }
+    // Any store that borrows, including those of submodules inside a Git directory.
+    if names.contains("alternates") && job.path.ends_with("/objects/info") {
+        let objects = std.path.parent(job.path) ?? ""
+        out.stores.push(Store { borrower: std.path.parent(objects) ?? "", objects })
+    }
     if git is .Some(dir) {
         if common_dir(dir) is .Some(repo) { out.stores.push(Store { borrower: job.path.clone(), objects: child(repo, "objects") }) }
         else { out.miss(target, dir) }
     }
     if bare || git.is_some() && kind.generated() { let i = out.part(target); out.parts[i].tally.nested_git += 1 }
-    if git is .Some(dir) && !kind.generated() && !dir.contains("/modules/") {
+    if git is .Some(dir) && !kind.generated() {
         target = w.next_id.fetch_add(1, .Relaxed)
         kind = if last_name(std.path.parent(dir) ?? "") == "worktrees" { .Worktree } else { .Checkout }
         out.targets.push(Target { id: target, parent: job.target, kind, path: job.path.clone(), checkout })
