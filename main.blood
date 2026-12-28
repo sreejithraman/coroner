@@ -1,7 +1,7 @@
 /// Reports what takes space, what deleting it would free, and what it belongs to. Never deletes.
 namespace coroner
 
-priv const USAGE: str = "usage: coroner FOLDER... > report.json
+priv const USAGE: str = "usage: coroner [--candidate PATH]... FOLDER... > report.json
        coroner --schema
        coroner -h | --help
 
@@ -13,6 +13,13 @@ Give non-overlapping folders, including every potential borrower. A scan or
 report. Ignore new fields within a version. Reject unknown versions.
 Exit 0 includes partial scans. Help goes to stderr with exit 0. Bad input
 writes stderr only and exits 2. A stdout write error exits 1. Discard its output.
+
+Repeat --candidate PATH to evaluate folders at or below the explicit roots.
+Aliases and nested choices collapse. Roots and targets still cover the full scan.
+selection is null without candidates. Otherwise read selection.together for the
+union, gaps for missed entries, and lends_to for surviving borrowers in scope.
+selection.git counts tracked, untracked and ignored entries per path.
+outside_worktrees lists registrations beyond the scan as leads only.
 
 Read coverage first. A partial walk skips unreadable entries, mounts or cloud
 data. Check gaps (counts), unread (paths) and issues (check, code, path).
@@ -77,6 +84,17 @@ priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "comple
     checks: Checks
 }
 
+@derive(std.Json) pub struct Selection {
+    paths: Vec<str>
+    git: Vec<PathGit>
+    outside_worktrees: Option<Vec<str>>
+    files: u64
+    apparent_bytes: u64
+    together: Frees
+    gaps: Gaps
+    lends_to: Option<Vec<str>>
+}
+
 @derive(std.Json) pub struct Report {
     version: u64
     roots: Vec<str>
@@ -92,6 +110,7 @@ priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "comple
     coverage: Coverage
     issues: Vec<Issue>
     targets: Vec<Row>
+    selection: Option<Selection>
 }
 
 priv fn Tally.frees(t: Tally) -> Frees { Frees { at_least: t.at_least, at_most: t.at_most } }
@@ -132,7 +151,11 @@ priv fn check_issues(rows: Vec<Row>, processes_known: bool, snapshots_known: boo
 }
 
 pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
-    let c = census(roots)
+    evaluate(roots, [])
+}
+
+pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let c = census(roots, candidates)
     let by_hash: Map<str, str> = Map.new()
     for p in c.projects {
         by_hash.insert(path_hash(p), p.clone())
@@ -178,6 +201,15 @@ pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, F
     let all: view Tally = c.tallies[0]
     let local_snapshots = snapshots()
     let issues = check_issues(rows, using.is_some(), local_snapshots.is_some())
+    let selection: Option<Selection> = if candidates.is_empty() { .None } else {
+        let sum = c.selected
+        let (git, outside_worktrees) = inspect_selection(roots, c.scopes, sum.unreadable > 0 || sum.elsewhere > 0, mut issues)
+        .Some(Selection {
+            git, outside_worktrees
+            paths: candidates.clone(), files: sum.files, apparent_bytes: sum.apparent
+            together: sum.frees(), gaps: sum.gaps(), lends_to: lent(surviving_borrowers(candidates, loans.found), unread)
+        })
+    }
     let scope = Coverage {
         walk: coverage(!c.unread.is_empty() || all.elsewhere > 0)
         borrowers: coverage(!unread.is_empty())
@@ -191,24 +223,64 @@ pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, F
         }
     }
     Report {
-        version: 1, roots: roots.clone(), together: all.frees(), apparent_bytes: all.apparent
+        selection, version: 1, roots: roots.clone(), together: all.frees(), apparent_bytes: all.apparent
         gaps: all.gaps(), local_snapshots, unread, coverage: scope, issues, targets: rows
     }
+}
+
+priv fn folder(a: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if a == "" { return .Err("cannot find empty path") }
+    let .Some(real) = real_path(a) else { return .Err("cannot find $a") }
+    let info = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return .Err("cannot find $a") }
+    if info.kind != .Dir { return .Err("expected a folder: $a") }
+    .Ok(real)
+}
+
+pub fn contains_path(roots: Vec<str>, path: str) -> bool {
+    for root in roots { if path == root || path.starts_with(child(root, "")) { return true } }
+    false
 }
 
 /// The real path of every argument. Overlapping roots would count the same files twice.
 pub fn check_roots(args: Vec<str>) -> std.Result<Vec<str>, str> needs { std.sys.Process, std.sys.Fs } {
     let roots: Vec<str> = []
     for a in args {
-        let .Some(real) = real_path(a) else { return .Err("cannot find $a") }
-        let info = try { std.sys.Fs.stat(real)? } catch { std.sys.IoError { .. } => return .Err("cannot find $a") }
-        if info.kind != .Dir { return .Err("expected a folder: $a") }
+        let real = match folder(a) { .Ok(path) => path, .Err(why) => return .Err(why) }
         for r in roots {
             if r == real || real.starts_with(child(r, "")) || r.starts_with(child(real, "")) { return .Err("$real and $r overlap") }
         }
         roots.push(real)
     }
     .Ok(roots)
+}
+
+priv struct Query { roots: Vec<str>, candidates: Vec<str> }
+
+priv fn query(args: Vec<str>) -> std.Result<Query, str> needs { std.sys.Process, std.sys.Fs } {
+    let folders: Vec<str> = []
+    let paths: Vec<str> = []
+    let take_path = false
+    for a in args {
+        if take_path {
+            if a.starts_with("-") { return .Err(USAGE) }
+            paths.push(a.clone())
+            take_path = false
+        } else if a == "--candidate" { take_path = true }
+        else if a.starts_with("-") { return .Err(USAGE) }
+        else { folders.push(a.clone()) }
+    }
+    if take_path || folders.is_empty() { return .Err(USAGE) }
+    let roots = match check_roots(folders) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    let resolved: Vec<str> = []
+    for name in paths {
+        let path = match folder(name) { .Ok(p) => p, .Err(why) => return .Err(why) }
+        if !contains_path(roots, path) { return .Err("candidate outside scan roots: $name") }
+        resolved.push(path)
+    }
+    resolved.sort()
+    let candidates: Vec<str> = []
+    for path in resolved { if !contains_path(candidates, path) { candidates.push(path.clone()) } }
+    .Ok(Query { roots, candidates })
 }
 
 priv fn emit(out: [u8]) -> u8 needs { std.sys.Stdio } {
@@ -221,15 +293,16 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, Folder, std.tasks.Tasks = std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() == 1 && args[0] == "--schema" { return emit(std.bytes.of_str(REPORT_SCHEMA)) }
-        if args.is_empty() || args[0].starts_with("-") {
+        if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") {
             std.sys.Stdio.eprintln(USAGE)
-            return if !args.is_empty() && (args[0] == "--help" || args[0] == "-h") { 0 } else { 2 }
+            return 0
         }
-        match check_roots(args) {
+        match query(args) {
             .Err(why) => { std.sys.Stdio.eprintln("coroner: $why"); 2 }
-            .Ok(roots) => {
+            .Ok(q) => {
                 let out = std.bytes.Bytes.new()
-                std.json.encode_pretty_into(report(roots), std.json.PrettyOptions {}, mut out)
+                let result = if q.candidates.is_empty() { report(q.roots) } else { evaluate(q.roots, q.candidates) }
+                std.json.encode_pretty_into(result, std.json.PrettyOptions {}, mut out)
                 out.push_byte('\n')
                 emit(out.view_of())
             }

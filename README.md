@@ -18,6 +18,22 @@ jq -r '.targets | sort_by(-.frees_bytes.at_least, .path) | .[:10][]
 
 **Exit 0 can include partial evidence.** Resolve relevant gaps independently or keep the folder. Even a complete scan cannot see borrowers outside the roots or tell whether a task has finished. Recheck before acting.
 
+## Evaluate a set of folders
+
+Keep potential borrowers in the scan. Repeat `--candidate PATH` to ask about any folders at or below the explicit roots, including folders without target rows.
+
+```sh
+coroner ~/Projects --candidate ~/Projects/app/.build --candidate ~/Projects/cache > query.json &&
+jq '{roots, coverage, issues, unread, selection}' query.json
+```
+
+Paths resolve from the working directory. A missing directory, file or symlink resolving outside the roots rejects the entire query with exit 2. `selection.paths` lists resolved paths in ascending order. Aliases collapse and a parent covers its children. With no candidates, `selection` is null.
+
+- `selection.together` recomputes the range across the union. Two names for one hard-linked file can each free zero alone and release its blocks once together. `files`, `apparent_bytes` and `gaps` inside `selection` also describe the union. Top-level totals, targets and gaps still cover all roots.
+- `selection.lends_to` identifies surviving repositories within the scan that read objects from the selection, including through other repositories. It excludes selected borrowers. Check the whole scan’s `coverage.borrowers` even when the selection has no gaps. Known paths survive partial coverage. With none found, partial coverage gives null and complete coverage gives `[]`.
+- `selection.git[]` gives each selected path and nested repository its own check. For a checkout, `files` counts tracked index entries, untracked files and ignored files under that path. Git treats names literally. Counts from different repositories can overlap. `files` is null when the check failed or no checkout applies. See `check` and `candidate_git` issues.
+- `selection.outside_worktrees` lists paths Git registers beyond the scan for the relevant repositories. These are leads only. Coroner never adds them to the walk. Registrations can be stale. Check `worktrees` issues and selection gaps for missing evidence. If either prevents a full result and no leads were found, the list is null.
+
 ## `du` is an unreliable witness
 
 <img align="right" width="380" src="docs/clones.jpg" alt="Two hard drives on one slab, fed by a single shared vessel.">
@@ -46,7 +62,7 @@ A repository can read its Git objects out of another folder. Swift package build
 
 `coroner FOLDER...` and `coroner --schema` each write one JSON object to stdout and exit 0. The latter returns this binary's JSON Schema (draft 2020-12) without scanning. `-h` and `--help` print help to stderr and exit 0. Invalid usage, missing paths, files and overlapping roots produce only stderr and exit 2. A stdout write error exits 1. Discard output on failure.
 
-Check `version` before parsing. In v1, ignore additional fields and treat unfamiliar diagnostics conservatively. Older v1 reports can lack `coverage`, `issues` and target `checks`. Treat missing diagnostics as unknown. Removing fields or changing their types or meaning requires a new version.
+Check `version` before parsing. In v1, ignore additional fields and treat unfamiliar diagnostics conservatively. Older v1 reports can lack `selection`, `coverage`, `issues` and target `checks`. Treat missing diagnostics as unknown. Removing fields or changing their types or meaning requires a new version.
 
 Each part of `coverage` is `complete` or `partial` within its scope.
 
@@ -86,7 +102,7 @@ install -m 755 coroner ~/.local/bin/
 
 Git runs inside a macOS sandbox that denies every write and all network access, so not even a repository's own filters can change anything. Nothing is fetched and no hook runs.
 
-`blood test` runs the Blood suite. Run `python3 tests/cli.py ./coroner` as a regular user to check the release binary against disposable fixtures. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
+`blood test` runs the Blood suite. Run `python3 tests/cli.py ./coroner` as a regular user to check the release binary against disposable fixtures. `python3 tests/volumes.py ./coroner` checks identities across two scratch APFS volumes. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
 
 ## Next of kin
 

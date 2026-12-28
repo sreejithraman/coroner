@@ -5,9 +5,10 @@ pub const REPORT_SCHEMA: str = r##"{
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Coroner report v1",
   "type": "object",
-  "required": ["version", "roots", "together", "apparent_bytes", "gaps", "local_snapshots", "unread", "targets", "coverage", "issues"],
+  "required": ["version", "roots", "together", "apparent_bytes", "gaps", "local_snapshots", "unread", "targets", "coverage", "issues", "selection"],
   "properties": {
     "version": {"const": 1},
+    "selection": {"$ref": "#/$defs/selection"},
     "roots": {"$ref": "#/$defs/paths"},
     "together": {"$ref": "#/$defs/range"},
     "apparent_bytes": {"$ref": "#/$defs/count"},
@@ -28,7 +29,7 @@ pub const REPORT_SCHEMA: str = r##"{
       "items": {
         "type": "object", "required": ["check", "code", "path"],
         "properties": {
-          "check": {"enum": ["walk", "lends_to", "git", "tracked_files", "owner.exists", "in_use_by", "local_snapshots"]},
+          "check": {"enum": ["walk", "lends_to", "git", "tracked_files", "owner.exists", "in_use_by", "local_snapshots", "candidate_git", "worktrees"]},
           "code": {"enum": ["unread", "elsewhere", "check_failed", "ambiguous_path"]},
           "path": {"type": ["string", "null"], "description": "Affected path, containing root for elsewhere, or null for a scan-wide failure."}
         }
@@ -48,6 +49,37 @@ pub const REPORT_SCHEMA: str = r##"{
     "gaps": {
       "type": "object", "required": ["unreadable", "elsewhere"],
       "properties": {"unreadable": {"$ref": "#/$defs/count"}, "elsewhere": {"$ref": "#/$defs/count"}}
+    },
+    "pathGit": {
+      "type": "object",
+      "required": ["path", "checkout", "check", "files"],
+      "properties": {
+        "path": {"type": "string"},
+        "checkout": {"type": ["string", "null"]},
+        "check": {"$ref": "#/$defs/check"},
+        "files": {
+          "type": ["object", "null"], "required": ["tracked", "untracked", "ignored"],
+          "properties": {
+            "tracked": {"$ref": "#/$defs/count"},
+            "untracked": {"$ref": "#/$defs/count"},
+            "ignored": {"$ref": "#/$defs/count"}
+          }
+        }
+      }
+    },
+    "selection": {
+      "type": ["object", "null"],
+      "required": ["paths", "files", "apparent_bytes", "together", "gaps", "lends_to", "git", "outside_worktrees"],
+      "properties": {
+        "git": {"type": "array", "items": {"$ref": "#/$defs/pathGit"}},
+        "outside_worktrees": {"type": ["array", "null"], "items": {"type": "string"}},
+        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
+        "files": {"$ref": "#/$defs/count"},
+        "apparent_bytes": {"$ref": "#/$defs/count"},
+        "together": {"$ref": "#/$defs/range"},
+        "gaps": {"$ref": "#/$defs/gaps"},
+        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}}
+      }
     },
     "target": {
       "type": "object",
