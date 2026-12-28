@@ -24,12 +24,12 @@ pub struct Target { id: u32, parent: u32, kind: Kind, path: str, checkout: str =
 /// More threads than this wait for each other in the file system.
 priv const MAX_WORKERS: u64 = 8
 
-priv struct Work { path: str, target: u32, kind: Kind, checkout: str, in_git: bool = false, selected: bool = false }
+priv struct Work { path: str, target: u32, kind: Kind, checkout: str, in_git: bool = false, bare_repo: str = "", unresolved: bool = false, selected: bool = false }
 
 /// What one worker found in some folders, for one target.
 priv struct Part { target: u32, selected: bool, tally: Tally = Tally {}, shared: Vec<Shared> = [] }
 
-pub struct GitScope { path: str, checkout: str = "", bare: bool = false, unread: bool = false }
+pub struct GitScope { path: str, checkout: str = "", bare_repo: str = "", unread: bool = false }
 
 priv struct Batch {
     scopes: Vec<GitScope> = []
@@ -111,11 +111,13 @@ pub fn census(roots: Vec<str>, candidates: Vec<str>) -> Census needs { std.tasks
     let c = Census { targets: [Target { id: 0, parent: 0, kind: .Everything, path: "" }], tallies: [], projects: [], stores: [], unread: [] }
     for i in 0..n {
         let id = i.to_u32() + 1
+        let unresolved = false
         let t = root_target(id, roots[i]) ?? {
+            unresolved = true
             c.unread.push(std.path.parent(roots[i]) ?? "/")
             Target { id, parent: 0, kind: .Root, path: roots[i].clone() }
         }
-        let _ = w.todo.send(Work { path: t.path.clone(), target: id, kind: t.kind, checkout: t.checkout.clone() })
+        let _ = w.todo.send(Work { path: t.path.clone(), unresolved, target: id, kind: t.kind, checkout: t.checkout.clone() })
         c.targets.push(move t)
     }
     if n == 0 { w.todo.close() }
@@ -139,7 +141,7 @@ pub fn census(roots: Vec<str>, candidates: Vec<str>) -> Census needs { std.tasks
     for path in candidates {
         if !matched.contains(path) {
             c.selected.unreadable += 1
-            c.unread.push(path.clone())
+            if !c.unread.contains(path) { c.unread.push(path.clone()) }
             c.scopes.push(GitScope { path: path.clone(), unread: true })
         }
     }
@@ -244,12 +246,14 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     let names: Set<str> = Set.new()
     // The Git directory of the checkout here, if any.
     let git: Option<str> = .None
+    let unread_link = false
     for e in entries {
         names.insert(e.name.clone())
         if e.name != ".git" { continue }
+        if e.failed || e.elsewhere { unread_link = true; continue }
         if e.dir { git = .Some(child(job.path, ".git")); continue }
         match git_link(job.path) {
-            .None => out.miss(job.target, selected, child(job.path, ".git"))
+            .None => { unread_link = true; out.miss(job.target, selected, child(job.path, ".git")) }
             .Some(link) => if link != "" { git = .Some(link) }
         }
     }
@@ -277,8 +281,11 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     }
     // A checkout inside a generated folder has no target row, but still owns its files.
     if git.is_some() && kind.generated() { checkout = job.path.clone() }
-    if selected && (!job.selected || git.is_some() || bare) {
-        out.scopes.push(GitScope { path: job.path.clone(), checkout: checkout.clone(), bare })
+    let unresolved = unread_link || job.unresolved && !git.is_some() && !bare
+    let bare_repo = if bare { job.path.clone() } else if unresolved || git.is_some() { "" } else { job.bare_repo.clone() }
+    if unresolved || bare { checkout = "" }
+    if selected && (!job.selected || git.is_some() || bare || unread_link) {
+        out.scopes.push(GitScope { path: job.path.clone(), checkout: checkout.clone(), bare_repo: bare_repo.clone(), unread: unresolved })
     }
     let packages = last_name(job.path) == "SourcePackages" && (names.contains("checkouts") || names.contains("repositories"))
     if !kind.generated() && target == job.target && !job.in_git && (packages || xcode_layout(names)) {
@@ -291,12 +298,25 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     let at = out.part(target, selected)
     for e in entries {
         if e.failed { out.miss(target, selected, child(job.path, e.name)); continue }
-        if e.elsewhere { out.parts[at].tally.elsewhere += 1; if e.dir { out.unread.push(child(job.path, e.name)) }; continue }
+        if e.elsewhere {
+            let part = at
+            if e.dir {
+                let path = child(job.path, e.name)
+                if !selected && w.candidates.contains(path) {
+                    part = out.part(target, true)
+                    out.scopes.push(GitScope { path: path.clone(), unread: true })
+                }
+                out.unread.push(path)
+            }
+            out.parts[part].tally.elsewhere += 1
+            continue
+        }
         if !e.dir {
             out.parts[at].tally.files += 1
             out.parts[at].tally.activity.include(e.mtime_ms)
             if e.mtime_ms is .None { out.parts[at].tally.activity.missing_mtimes += 1 }
             if e.shares() {
+                if e.missing_identity() { out.miss(target, selected, child(job.path, e.name)) }
                 out.parts[at].shared.push(Shared { device: e.device, ino: e.ino, links: e.links, allocated: e.allocated, private: e.private, clone_id: e.clone_id, clones: e.clones })
             } else {
                 out.parts[at].tally.apparent += e.allocated
@@ -312,11 +332,11 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
             if generated_kind(e.name, here, names) is .Some(made) {
                 let id = w.next_id.fetch_add(1, .Relaxed)
                 out.targets.push(Target { id, parent: target, kind: made, path: path.clone(), checkout: checkout.clone() })
-                mine.push(Work { path, selected, target: id, kind: made, checkout: checkout.clone() })
+                mine.push(Work { path, selected, unresolved, bare_repo: bare_repo.clone(), target: id, kind: made, checkout: checkout.clone() })
                 continue
             }
         }
-        mine.push(Work { path, selected, target, kind, checkout: checkout.clone(), in_git })
+        mine.push(Work { path, selected, unresolved, bare_repo: bare_repo.clone(), target, kind, checkout: checkout.clone(), in_git })
     }
 }
 

@@ -18,6 +18,8 @@ Repeat --candidate PATH to evaluate folders at or below the explicit roots.
 Aliases and nested choices collapse. Roots and targets still cover the full scan.
 selection is null without candidates. Otherwise read selection.together for the
 union, gaps for missed entries, and lends_to for surviving borrowers in scope.
+A partial_store issue means dependencies on a selected part of an object
+store are unknown even when whole-store discovery is complete.
 selection.git counts tracked, untracked and ignored entries per path.
 outside_worktrees lists registrations beyond the scan as leads only.
 
@@ -31,8 +33,8 @@ scan_ms and activity.newest_mtime_ms use Unix milliseconds. The latter is
 null without observed file times. Check missing_mtimes and gaps. Directory
 identity is device and inode or null. IDs can be reused. Scans are not atomic.
 
-Read coverage first. A partial walk skips unreadable entries, mounts or cloud
-data. Check gaps (counts), unread (paths) and issues (check, code, path).
+Read coverage first. A partial walk can miss sharing IDs, entries, mounts
+or cloud data. Check gaps (counts), unread (paths) and issues (check, code, path).
 Partial borrowers can hide additional dependencies. Partial checks mean one
 or more applicable probes failed. Null evidence is unknown unless inapplicable
 or explicitly empty below. Investigate gaps before relying on an absence.
@@ -54,7 +56,7 @@ targets are ordered by frees_bytes.at_most descending, then path ascending.
 @derive(std.Json, Copy, Eq) pub struct Frees { at_least: u64, at_most: u64 }
 
 @derive(std.Json, Copy, Eq) pub struct Gaps {
-    /// Folders and entries that could not be read. Their sizes are missing.
+    /// Folders, entries or sharing attributes that could not be read.
     unreadable: u64
     /// Mounts and files kept in the cloud, which were not entered.
     elsewhere: u64
@@ -149,8 +151,8 @@ priv fn snapshots() -> Option<u64> needs { std.sys.Process } {
 }
 
 /// No borrower found is only an answer when everything could be read.
-priv fn lent(found: Vec<str>, unread: Vec<str>) -> Option<Vec<str>> {
-    if found.is_empty() && !unread.is_empty() { .None } else { .Some(found.clone()) }
+priv fn lent(found: Vec<str>, incomplete: bool) -> Option<Vec<str>> {
+    if found.is_empty() && incomplete { .None } else { .Some(found.clone()) }
 }
 
 priv fn known_users(found: Vec<User>, path: str) -> Option<Vec<User>> {
@@ -181,6 +183,8 @@ pub fn report(roots: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks,
 
 pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let scan_ms = std.sys.Clock.wall().ns / 1_000_000
+    let ids: Map<str, Option<DirectoryId>> = Map.new()
+    for path in candidates { ids.insert(path.clone(), directory_id(path)) }
     let c = census(roots, candidates)
     let by_hash: Map<str, str> = Map.new()
     for p in c.projects {
@@ -189,11 +193,9 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
         if p.starts_with("/private/") { by_hash.insert(path_hash(p[8..p.len()].clone()), p.clone()) }
     }
     let loans = follow(c.stores)
-    c.unread.sort()
-    loans.unread.sort()
     let unread = c.unread.clone()
     for u in loans.unread { unread.push(u.clone()) }
-    if !loans.unread.is_empty() { unread.sort() }
+    unread.sort()
     let by_path = paths(c.targets)
     let using = users(c.targets)
     let rows: Vec<Row> = []
@@ -209,13 +211,13 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
         let found = borrowers(t.path, loans.found, by_path, c.targets)
         found.sort()
         rows.push(Row {
-            identity: directory_id(t.path), activity: .Some(sum.activity)
+            identity: ids.lookup(t.path) ?? directory_id(t.path), activity: .Some(sum.activity)
             checks: Checks { git: status(inspect_git, state.is_some()), tracked_files: status(inspect_index, tracked.is_some()) }
             path: t.path.clone(), kind: t.kind.label()
             inside: if t.parent == 0 || up.path == t.path { .None } else { .Some(up.path.clone()) }
             files: sum.files, apparent_bytes: sum.apparent, frees_bytes: sum.frees()
             owner: owner_of(t, by_hash), nested_git: if sum.unreadable > 0 && sum.nested_git == 0 { .None } else { .Some(sum.nested_git) }, gaps: sum.gaps()
-            lends_to: lent(found, unread)
+            lends_to: lent(found, !unread.is_empty())
             git: state
             tracked_files: tracked
             in_use_by: if using is .Some(all) { known_users(all[t.id.to_u64()], t.path) } else { .None }
@@ -228,16 +230,18 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
     let all = c.tallies[0].clone()
     let local_snapshots = snapshots()
     let issues = check_issues(rows, using.is_some(), local_snapshots.is_some())
+    let partial: Set<str> = Set.new()
     let selection: Option<Selection> = if candidates.is_empty() { .None } else {
         let sum = c.selected
         let (git, outside_worktrees) = inspect_selection(roots, c.scopes, sum.unreadable > 0 || sum.elsewhere > 0, mut issues)
         let identities: Vec<CandidateId> = []
-        for path in candidates { identities.push(CandidateId { path: path.clone(), identity: directory_id(path) }) }
+        for path in candidates { identities.push(CandidateId { path: path.clone(), identity: ids.lookup(path) ?? .None }) }
+        let survivors = surviving_borrowers(candidates, loans.found, mut partial)
         .Some(Selection {
             identities, activity: .Some(sum.activity)
             git, outside_worktrees
             paths: candidates.clone(), files: sum.files, apparent_bytes: sum.apparent
-            together: sum.frees(), gaps: sum.gaps(), lends_to: lent(surviving_borrowers(candidates, loans.found), unread)
+            together: sum.frees(), gaps: sum.gaps(), lends_to: lent(survivors, !unread.is_empty() || !partial.is_empty())
         })
     }
     let scope = Coverage {
@@ -245,6 +249,7 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
         borrowers: coverage(!unread.is_empty())
         checks: coverage(!issues.is_empty())
     }
+    for path in partial.items_view() { issues.push(Issue { check: "lends_to", code: "partial_store", path: .Some(path.clone()) }) }
     for path in c.unread { issues.push(Issue { check: "walk", code: "unread", path: .Some(path.clone()) }) }
     for path in loans.unread { issues.push(Issue { check: "lends_to", code: "unread", path: .Some(path.clone()) }) }
     for row in rows {
@@ -252,6 +257,7 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
             issues.push(Issue { check: "walk", code: "elsewhere", path: .Some(row.path.clone()) })
         }
     }
+    issues.sort()
     Report {
         scan_ms: .Some(scan_ms), activity: .Some(all.activity)
         selection, version: 1, roots: roots.clone(), together: all.frees(), apparent_bytes: all.apparent
@@ -276,7 +282,7 @@ pub fn contains_path(roots: Vec<str>, path: str) -> bool {
 pub fn check_roots(args: Vec<str>) -> std.Result<Vec<str>, str> needs { std.sys.Process, std.sys.Fs } {
     let roots: Vec<str> = []
     for a in args {
-        let real = match folder(a) { .Ok(path) => path, .Err(why) => return .Err(why) }
+        let real = folder(a)?
         for r in roots {
             if r == real || real.starts_with(child(r, "")) || r.starts_with(child(real, "")) { return .Err("$real and $r overlap") }
         }
@@ -302,10 +308,10 @@ priv fn query(args: Vec<str>) -> std.Result<Query, str> needs { std.sys.Process,
         else { folders.push(a.clone()) }
     }
     if option != "" || folders.is_empty() { return .Err(USAGE) }
-    let roots = match check_roots(folders) { .Ok(r) => r, .Err(why) => return .Err(why) }
+    let roots = check_roots(folders)?
     let resolved: Vec<str> = []
     for name in paths {
-        let path = match folder(name) { .Ok(p) => p, .Err(why) => return .Err(why) }
+        let path = folder(name)?
         if !contains_path(roots, path) { return .Err("candidate outside scan roots: $name") }
         resolved.push(path)
     }

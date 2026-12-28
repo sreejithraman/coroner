@@ -14,6 +14,10 @@ namespace coroner
 
 pub fn Entry.shares(e: Entry) -> bool { e.links > 1 || e.clones > 1 || e.private < e.allocated }
 
+pub fn Entry.missing_identity(e: Entry) -> bool {
+    (e.links > 1 || e.clones > 1) && (e.device == 0 || e.ino == 0) || e.clones > 1 && e.clone_id == 0
+}
+
 @derive(std.Json, Copy, Eq) pub struct Activity {
     newest_mtime_ms: Option<i64> = .None
     missing_mtimes: u64 = 0

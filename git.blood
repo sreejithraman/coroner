@@ -112,12 +112,8 @@ priv fn path_files(checkout: str, path: str) -> Option<GitFiles> needs { std.sys
     let whole = checkout == path
     let tracked = if whole {
         if !is_checkout(checkout) { return .None }
-        let .Some(index) = git(checkout, ["ls-files", "-z"]) else { return .None }
-        entries(index)
-    } else {
-        let .Some(n) = tracked_files(checkout, path) else { return .None }
-        n
-    }
+        entries(git(checkout, ["ls-files", "-z"])?)
+    } else { tracked_files(checkout, path)? }
     let name = if whole { "." } else { path[child(checkout, "").len()..path.len()].clone() }
     let .Some(new) = git(checkout, ["--literal-pathspecs", "ls-files", "-z", "--others", "--exclude-standard", "--", name.clone()]) else { return .None }
     let .Some(ignored) = git(checkout, ["--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", name.clone()]) else { return .None }
@@ -147,16 +143,17 @@ pub fn inspect_selection(roots: Vec<str>, scopes: Vec<GitScope>, gaps: bool, mut
     let outside: Vec<str> = []
     let incomplete = gaps
     for scope in scopes {
-        let applies = scope.checkout != "" && !scope.bare
+        if scope.unread { incomplete = true }
+        let applies = scope.checkout != ""
         let files: Option<GitFiles> = if applies { path_files(scope.checkout, scope.path) } else { .None }
-        let check = if files.is_some() { "ok" } else if applies || scope.unread { "failed" } else { "inapplicable" }
+        let check = status(applies || scope.unread, files.is_some())
         if check == "failed" { issues.push(Issue { check: "candidate_git", path: .Some(scope.path.clone()) }) }
         evidence.push(PathGit {
             path: scope.path.clone(), checkout: if applies { .Some(scope.checkout.clone()) } else { .None }, check, files
         })
-        let repo = if scope.bare { scope.path.clone() } else { scope.checkout.clone() }
+        let repo = if applies { scope.checkout.clone() } else { scope.bare_repo.clone() }
         if repo == "" || !seen.insert(repo.clone()) { continue }
-        if registrations(repo, scope.bare) is .Some(paths) {
+        if registrations(repo, !applies) is .Some(paths) {
             for path in paths {
                 if !contains_path(roots, path) && !outside.contains(path) { outside.push(path.clone()) }
             }

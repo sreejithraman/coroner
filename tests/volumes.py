@@ -56,6 +56,12 @@ def check(tool, roots, apparent, low, high):
 
 def run(tool, a, b):
     assert a.stat().st_dev != b.stat().st_dev
+    mount = str(a.resolve())
+    report = json.loads(subprocess.check_output([tool, a.parent, "--candidate", a]))
+    assert report["selection"]["gaps"] == {"unreadable": 0, "elsewhere": 1}
+    assert report["unread"].count(mount) == 1
+    assert report["issues"].count(dict(check="walk", code="unread", path=mount)) == 1
+    print("Skipped candidate mount counted once", mount)
     for kind in ("link", "clone"):
         left, right = [], []
         for volume_root, source in zip((a, b), matching_files(a, b, kind)):

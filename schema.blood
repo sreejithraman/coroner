@@ -24,7 +24,7 @@ pub const REPORT_SCHEMA: str = r##"{
       "properties": {
         "walk": {"$ref": "#/$defs/coverage", "description": "Traversal of the given roots, including skipped entries."},
         "borrowers": {"$ref": "#/$defs/coverage", "description": "Discovery within these roots only. Unread paths can hide more borrowers."},
-        "checks": {"$ref": "#/$defs/coverage", "description": "Applicable Git, tracked file, process, owner existence and snapshot checks."}
+        "checks": {"$ref": "#/$defs/coverage", "description": "Applicable Git, tracked file, candidate Git, worktree registration, process, owner existence and snapshot checks."}
       }
     },
     "issues": {
@@ -33,7 +33,7 @@ pub const REPORT_SCHEMA: str = r##"{
         "type": "object", "required": ["check", "code", "path"],
         "properties": {
           "check": {"enum": ["walk", "lends_to", "git", "tracked_files", "owner.exists", "in_use_by", "local_snapshots", "candidate_git", "worktrees"]},
-          "code": {"enum": ["unread", "elsewhere", "check_failed", "ambiguous_path"]},
+          "code": {"enum": ["unread", "elsewhere", "partial_store", "check_failed", "ambiguous_path"]},
           "path": {"type": ["string", "null"], "description": "Affected path, containing root for elsewhere, or null for a scan-wide failure."}
         }
       }
@@ -79,19 +79,7 @@ pub const REPORT_SCHEMA: str = r##"{
             }
           }
         },
-        "selection": {
-          "type": "object", "properties": {
-            "activity": {"$ref": "#/$defs/selection/properties/activity"},
-            "identities": {"$ref": "#/$defs/selection/properties/identities"},
-            "git": {"$ref": "#/$defs/selection/properties/git"},
-            "files": {"$ref": "#/$defs/selection/properties/files"},
-            "apparent_bytes": {"$ref": "#/$defs/selection/properties/apparent_bytes"},
-            "together": {"$ref": "#/$defs/selection/properties/together"},
-            "gaps": {"$ref": "#/$defs/selection/properties/gaps"},
-            "lends_to": {"$ref": "#/$defs/selection/properties/lends_to"},
-            "outside_worktrees": {"$ref": "#/$defs/selection/properties/outside_worktrees"}
-          }
-        },
+        "selection": {"type": "object", "$ref": "#/$defs/selectionFields"},
         "targets": {
           "type": "array", "description": "Changed target rows by path. Unobserved means the current walk has gaps. Previously unobserved includes unknown previous coverage. Disappearance is not proof of deletion.",
           "items": {
@@ -99,25 +87,7 @@ pub const REPORT_SCHEMA: str = r##"{
             "properties": {
               "path": {"type": "string"},
               "status": {"enum": ["changed", "replaced", "added", "disappeared", "unobserved", "previously_unobserved"]},
-              "before": {
-                "type": "object", "properties": {
-                  "identity": {"$ref": "#/$defs/target/properties/identity"},
-                  "activity": {"$ref": "#/$defs/target/properties/activity"},
-                  "kind": {"$ref": "#/$defs/target/properties/kind"},
-                  "inside": {"$ref": "#/$defs/target/properties/inside"},
-                  "owner": {"$ref": "#/$defs/target/properties/owner"},
-                  "files": {"$ref": "#/$defs/target/properties/files"},
-                  "apparent_bytes": {"$ref": "#/$defs/target/properties/apparent_bytes"},
-                  "frees_bytes": {"$ref": "#/$defs/target/properties/frees_bytes"},
-                  "gaps": {"$ref": "#/$defs/target/properties/gaps"},
-                  "nested_git": {"$ref": "#/$defs/target/properties/nested_git"},
-                  "git": {"$ref": "#/$defs/target/properties/git"},
-                  "tracked_files": {"$ref": "#/$defs/target/properties/tracked_files"},
-                  "checks": {"$ref": "#/$defs/target/properties/checks"},
-                  "in_use_by": {"$ref": "#/$defs/target/properties/in_use_by"},
-                  "lends_to": {"$ref": "#/$defs/target/properties/lends_to"}
-                }
-              }
+              "before": {"type": "object", "$ref": "#/$defs/targetFields"}
             }
           }
         }
@@ -156,6 +126,12 @@ pub const REPORT_SCHEMA: str = r##"{
     "selection": {
       "type": ["object", "null"],
       "required": ["paths", "activity", "identities", "files", "apparent_bytes", "together", "gaps", "lends_to", "git", "outside_worktrees"],
+      "$ref": "#/$defs/selectionFields",
+      "properties": {
+        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true}
+      }
+    },
+    "selectionFields": {
       "properties": {
         "activity": {"$ref": "#/$defs/activity"},
         "identities": {
@@ -167,19 +143,23 @@ pub const REPORT_SCHEMA: str = r##"{
         },
         "git": {"type": "array", "items": {"$ref": "#/$defs/pathGit"}},
         "outside_worktrees": {"type": ["array", "null"], "items": {"type": "string"}},
-        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true},
         "files": {"$ref": "#/$defs/count"},
         "apparent_bytes": {"$ref": "#/$defs/count"},
         "together": {"$ref": "#/$defs/range"},
         "gaps": {"$ref": "#/$defs/gaps"},
-        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}}
+        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Surviving borrowers. Check partial_store issues for selected subdirectories within borrowed stores. Null when no borrower is known and discovery or attribution is incomplete."}
       }
     },
     "target": {
       "type": "object",
       "required": ["path", "identity", "activity", "kind", "inside", "files", "apparent_bytes", "frees_bytes", "owner", "nested_git", "lends_to", "git", "tracked_files", "in_use_by", "gaps", "checks"],
+      "$ref": "#/$defs/targetFields",
       "properties": {
-        "path": {"type": "string"},
+        "path": {"type": "string"}
+      }
+    },
+    "targetFields": {
+      "properties": {
         "identity": {"$ref": "#/$defs/identity"},
         "activity": {"$ref": "#/$defs/activity"},
         "kind": {"type": "string"},
