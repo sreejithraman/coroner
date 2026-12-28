@@ -48,6 +48,15 @@ test "equal clone IDs on different devices do not complete a clone group" {
     assert split.at_most == 0
 }
 
+test "a skipped Git file leaves borrowers unknown without hiding known loans" {
+    let incomplete = hides_borrower(Entry { name: ".git", elsewhere: true })
+    assert incomplete
+    assert !hides_borrower(Entry { name: "plain", elsewhere: true })
+    assert hides_borrower(Entry { name: "folder", dir: true, elsewhere: true })
+    assert lent([], incomplete) is .None
+    assert lent(["known"], incomplete) == Option.Some(["known"])
+}
+
 test "missing sharing keys leave a gap only where grouping needs them" {
     assert Entry { links: 2 }.missing_identity()
     assert Entry { clones: 2, device: 1, ino: 3 }.missing_identity()

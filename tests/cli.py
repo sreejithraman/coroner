@@ -86,6 +86,12 @@ class Contract(unittest.TestCase):
             scope, = old["selection"]["git"]
             extra = dict(scope, path=str(root) + "/../outside")
             gap = dict(unreadable=1, elsewhere=0)
+            changed = dict(row["identity"], inode=row["identity"]["inode"] + 1)
+            for identity in (changed, None):
+                with self.subTest(identity=identity):
+                    selection = dict(old["selection"], identities=[dict(path=str(root), identity=identity)])
+                    prior.write_text(json.dumps(dict(old, selection=selection)))
+                    self.assertEqual(self.invoke(*args, "--since", prior, code=2).stdout, "")
             for data in (dict(old, coverage=dict(old["coverage"], walk="")),
                          dict(old, selection=dict(old["selection"], git=[scope, extra])),
                          dict(old, targets=[dict(row, gaps=gap)]),
@@ -108,11 +114,31 @@ class Contract(unittest.TestCase):
             git(repo, "commit", "--allow-empty", "-qm", "fixture")
             git(root, "clone", "-q", "--bare", repo, bare)
             git(bare, "worktree", "add", "-q", "--detach", outside)
-            for path in (bare, bare / "objects"):
-                with self.subTest(path=path):
-                    selected = self.output(root, "--candidate", path)["selection"]
+            store = bare / "objects"
+            for scan, path in ((root, bare), (root, store), (store, store), (store, store / "pack")):
+                with self.subTest(scan=scan, path=path):
+                    selected = self.output(scan, "--candidate", path)["selection"]
                     self.assertEqual(selected["outside_worktrees"], [str(outside)])
                     self.assertEqual(selected["git"], [dict(path=str(path), checkout=None, check="inapplicable", files=None)])
+
+    def test_checkout_with_bare_layout_names(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            git(root, "init", "-q")
+            for name in ("objects", "refs", ".build"):
+                (root / name).mkdir()
+            for name in ("HEAD", "Package.swift", ".build/kept"):
+                (root / name).touch()
+            git(root, "add", "-f", ".build/kept")
+            git(root, "commit", "-qm", "fixture")
+            build = root / ".build"
+            for args in ([], ["--candidate", build]):
+                report = self.output(root, *args)
+                row = next(r for r in report["targets"] if r["path"] == str(build))
+                self.assertEqual(row["owner"]["path"], str(root))
+                self.assertEqual(row["tracked_files"], 1)
+                if args:
+                    self.assertEqual(report["selection"]["git"][0]["files"]["tracked"], 1)
 
     def test_candidate_partial_object_store(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -403,10 +429,13 @@ class Contract(unittest.TestCase):
             old["unread"] = [str(root.with_name("outside"))]
             old["issues"].append(dict(check="lends_to", code="unread", path=old["unread"][0]))
             prior.write_text(json.dumps(old))
+            self.assertEqual(self.invoke(root, "--candidate", root, "--since", prior, code=2).stdout, "")
+            old["targets"][0]["lends_to"] = None
+            prior.write_text(json.dumps(old))
             current = self.output(root, "--candidate", root, "--since", prior)
             diff = current["comparison"]
             self.assertEqual(diff["replaced_candidates"], [])
-            self.assertEqual(diff["targets"], [dict(path=str(root), status="changed", before=dict(identity=None))])
+            self.assertEqual(diff["targets"], [dict(path=str(root), status="changed", before=dict(identity=None, lends_to=None))])
             self.assertIsNone(diff["selection"]["lends_to"])
             self.assertEqual(current["selection"]["lends_to"], [])
             self.assertEqual(diff["scan"]["unread"], old["unread"])

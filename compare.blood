@@ -89,7 +89,7 @@ priv fn valid_identity(id: Option<DirectoryId>) -> bool {
 priv fn consistent(r: Report) -> bool {
     let dated = r.scan_ms.is_some()
     let diagnostics = r.coverage.walk != ""
-    if dated != r.activity.is_some() || dated && !diagnostics || r.together.at_least > r.together.at_most { return false }
+    if dated != r.activity.is_some() || r.together.at_least > r.together.at_most { return false }
     if diagnostics && (!valid_coverage(r.coverage.walk) || !valid_coverage(r.coverage.borrowers) || !valid_coverage(r.coverage.checks)) { return false }
     if r.coverage.walk == "complete" {
         let none = Gaps { unreadable: 0, elsewhere: 0 }
@@ -99,14 +99,18 @@ priv fn consistent(r: Report) -> bool {
         for issue in r.issues { if issue.check == "walk" { return false } }
     }
     if r.coverage.borrowers == "complete" && !r.unread.is_empty() { return false }
-    let seen: Set<str> = Set.new()
+    let partial = r.coverage.borrowers == "partial"
+    let seen: Map<str, Option<DirectoryId>> = Map.new()
     for row in r.targets {
-        if !contains_path(r.roots, row.path) || row.path != std.path.normalize(row.path) || !seen.insert(row.path.clone()) { return false }
+        if !contains_path(r.roots, row.path) || row.path != std.path.normalize(row.path) || seen.contains(row.path) { return false }
+        seen.insert(row.path.clone(), row.identity)
+        if partial && row.lends_to is .Some(found) && found.is_empty() { return false }
         if row.frees_bytes.at_least > row.frees_bytes.at_most || dated != row.activity.is_some() || !valid_identity(row.identity) { return false }
         if diagnostics && (!valid_check(row.checks.git, row.git.is_some()) || !valid_check(row.checks.tracked_files, row.tracked_files.is_some())) { return false }
     }
     for root in r.roots { if !seen.contains(root) { return false } }
     if r.selection is .Some(s) {
+        if partial && s.lends_to is .Some(found) && found.is_empty() { return false }
         if s.paths.is_empty() || s.together.at_least > s.together.at_most || dated != s.activity.is_some() { return false }
         let scopes: Set<str> = Set.new()
         for g in s.git {
@@ -117,6 +121,7 @@ priv fn consistent(r: Report) -> bool {
         let ids: Vec<str> = []
         for entry in s.identities {
             if !valid_identity(entry.identity) { return false }
+            if seen.lookup(entry.path) is .Some(id) && id != entry.identity { return false }
             ids.push(entry.path.clone())
         }
         if sorted(ids) != sorted(s.paths) { return false }

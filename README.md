@@ -90,7 +90,7 @@ Each part of `coverage` is `complete` or `partial` within its scope.
 | `borrowers` | A path in `unread` could hide a borrower, including an unreadable Git alternates file beyond the roots. Known borrowers still appear. |
 | `checks` | An applicable Git, tracked-file, candidate Git, worktree registration, process, owner existence or local snapshot check could not answer. |
 
-Each `issues[]` entry names a `check`, a stable `code` and a `path`. `unread` identifies a path the walk or dependency search could not inspect. `elsewhere` names the root containing skipped entries. `check_failed` identifies an unavailable result, including tool errors, timeouts and warnings. `ambiguous_path` means process output could not rule out a match. A null issue path applies to the whole scan.
+Each `issues[]` entry names a `check`, a stable `code` and a `path`. `unread` identifies a path the walk or dependency search could not inspect. `elsewhere` names the root containing skipped entries. `check_failed` identifies an unavailable result, including tool errors, timeouts and warnings. `ambiguous_path` means process output could not rule out a match. `partial_store` marks a selection inside a borrowed Git object store whose individual dependencies are unknown. A null issue path applies to the whole scan.
 
 `roots` preserves argument order after resolving symlinks. `targets` lists roots, checkouts, worktrees and build folders by descending `frees_bytes.at_most`, then ascending path. A parent includes its children. Never sum the rows. Use `together` for all roots combined. All sizes are bytes. Local snapshots can delay actual recovery.
 

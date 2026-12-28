@@ -184,7 +184,12 @@ pub fn report(roots: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks,
 pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
     let scan_ms = std.sys.Clock.wall().ns / 1_000_000
     let ids: Map<str, Option<DirectoryId>> = Map.new()
-    for path in candidates { ids.insert(path.clone(), directory_id(path)) }
+    let identities: Vec<CandidateId> = []
+    for path in candidates {
+        let identity = directory_id(path)
+        ids.insert(path.clone(), identity)
+        identities.push(CandidateId { path: path.clone(), identity })
+    }
     let c = census(roots, candidates)
     let by_hash: Map<str, str> = Map.new()
     for p in c.projects {
@@ -234,8 +239,6 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys
     let selection: Option<Selection> = if candidates.is_empty() { .None } else {
         let sum = c.selected
         let (git, outside_worktrees) = inspect_selection(roots, c.scopes, sum.unreadable > 0 || sum.elsewhere > 0, mut issues)
-        let identities: Vec<CandidateId> = []
-        for path in candidates { identities.push(CandidateId { path: path.clone(), identity: ids.lookup(path) ?? .None }) }
         let survivors = surviving_borrowers(candidates, loans.found, mut partial)
         .Some(Selection {
             identities, activity: .Some(sum.activity)

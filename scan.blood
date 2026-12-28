@@ -24,12 +24,18 @@ pub struct Target { id: u32, parent: u32, kind: Kind, path: str, checkout: str =
 /// More threads than this wait for each other in the file system.
 priv const MAX_WORKERS: u64 = 8
 
-priv struct Work { path: str, target: u32, kind: Kind, checkout: str, in_git: bool = false, bare_repo: str = "", unresolved: bool = false, selected: bool = false }
+pub enum Repository { Outside, Unread, Checkout(str), Bare(str) }
+
+pub fn Repository.checkout(repo: Repository) -> str {
+    if repo is .Checkout(path) { path.clone() } else { "" }
+}
+
+priv struct Work { path: str, target: u32, kind: Kind, repo: Repository, in_git: bool = false, selected: bool = false }
 
 /// What one worker found in some folders, for one target.
 priv struct Part { target: u32, selected: bool, tally: Tally = Tally {}, shared: Vec<Shared> = [] }
 
-pub struct GitScope { path: str, checkout: str = "", bare_repo: str = "", unread: bool = false }
+pub struct GitScope { path: str, repo: Repository = .Unread }
 
 priv struct Batch {
     scopes: Vec<GitScope> = []
@@ -79,9 +85,17 @@ pub fn xcode_layout(names: Set<str>) -> bool {
     n >= 2
 }
 
+priv fn store_layout(names: Set<str>) -> bool {
+    names.contains("HEAD") && names.contains("objects") && names.contains("refs")
+}
+
+priv fn bare_layout(path: str, names: Set<str>) -> bool {
+    !names.contains(".git") && last_name(path) != ".git" && store_layout(names)
+}
+
 /// What a folder given on the command line is, from the folders around it: a build folder keeps its
 /// kind and its checkout when it is scanned alone.
-priv fn root_target(id: u32, path: str) -> Option<Target> needs { std.os.Libc, Folder } {
+priv fn root_target(id: u32, path: str, mut repo: Repository) -> Option<Target> needs { std.os.Libc, Folder } {
     let t = Target { id, parent: 0, kind: .Root, path: path.clone() }
     let at = path.clone()
     while at != "/" {
@@ -90,7 +104,8 @@ priv fn root_target(id: u32, path: str) -> Option<Target> needs { std.os.Libc, F
         let entries = try { list_folder(up)? } catch { std.os.Errno { .. } => return .None }
         for e in entries { beside.insert(e.name.clone()) }
         if generated_kind(last_name(at), last_name(up), beside) is .Some(kind) { t.kind = kind }
-        if beside.contains(".git") { t.checkout = up; break }
+        if beside.contains(".git") { t.checkout = up.clone(); repo = .Checkout(up); break }
+        if bare_layout(up, beside) { repo = .Bare(up); break }
         at = up
     }
     .Some(t)
@@ -111,13 +126,13 @@ pub fn census(roots: Vec<str>, candidates: Vec<str>) -> Census needs { std.tasks
     let c = Census { targets: [Target { id: 0, parent: 0, kind: .Everything, path: "" }], tallies: [], projects: [], stores: [], unread: [] }
     for i in 0..n {
         let id = i.to_u32() + 1
-        let unresolved = false
-        let t = root_target(id, roots[i]) ?? {
-            unresolved = true
+        let repo: Repository = .Outside
+        let t = root_target(id, roots[i], mut repo) ?? {
+            repo = .Unread
             c.unread.push(std.path.parent(roots[i]) ?? "/")
             Target { id, parent: 0, kind: .Root, path: roots[i].clone() }
         }
-        let _ = w.todo.send(Work { path: t.path.clone(), unresolved, target: id, kind: t.kind, checkout: t.checkout.clone() })
+        let _ = w.todo.send(Work { path: t.path.clone(), repo, target: id, kind: t.kind })
         c.targets.push(move t)
     }
     if n == 0 { w.todo.close() }
@@ -142,7 +157,7 @@ pub fn census(roots: Vec<str>, candidates: Vec<str>) -> Census needs { std.tasks
         if !matched.contains(path) {
             c.selected.unreadable += 1
             if !c.unread.contains(path) { c.unread.push(path.clone()) }
-            c.scopes.push(GitScope { path: path.clone(), unread: true })
+            c.scopes.push(GitScope { path: path.clone() })
         }
     }
     c.scopes.sort_by { (a: GitScope, b: GitScope) -> Ordering => a.path.cmp(b.path) }
@@ -233,12 +248,15 @@ priv fn Batch.part(mut b: Batch, target: u32, selected: bool) -> u64 {
     b.parts.len() - 1
 }
 
+/// A skipped directory can contain repositories. A skipped Git file can name a lender.
+priv fn hides_borrower(e: Entry) -> bool { e.elsewhere && (e.dir || e.name == ".git") }
+
 priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) needs { std.os.Libc, Folder, std.sys.Fs } {
     let selected = job.selected || w.candidates.contains(job.path)
 
     let entries = try { list_folder(job.path)? } catch {
         std.os.Errno { .. } => {
-            if selected && !job.selected { out.scopes.push(GitScope { path: job.path.clone(), unread: true }) }
+            if selected && !job.selected { out.scopes.push(GitScope { path: job.path.clone() }) }
             out.miss(job.target, selected, job.path)
             return
         }
@@ -257,10 +275,10 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
             .Some(link) => if link != "" { git = .Some(link) }
         }
     }
-    let (target, kind, checkout) = (job.target, job.kind, job.checkout.clone())
-    let bare = names.contains("HEAD") && names.contains("objects") && names.contains("refs") && last_name(job.path) != ".git" && !job.in_git
+    let (target, kind) = (job.target, job.kind)
+    let bare = !job.in_git && bare_layout(job.path, names)
     // By name as well as by its alternates below, because `objects` can be a symlink.
-    if names.contains("HEAD") && names.contains("objects") && names.contains("refs") {
+    if store_layout(names) {
         out.stores.push(Store { borrower: job.path.clone(), objects: child(job.path, "objects") })
     }
     // Any store that borrows, including those of submodules inside a Git directory.
@@ -276,22 +294,19 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
     if git is .Some(dir) && !kind.generated() {
         target = w.next_id.fetch_add(1, .Relaxed)
         kind = if last_name(std.path.parent(dir) ?? "") == "worktrees" { .Worktree } else { .Checkout }
-        out.targets.push(Target { id: target, parent: job.target, kind, path: job.path.clone(), checkout })
-        checkout = job.path.clone()
+        out.targets.push(Target { id: target, parent: job.target, kind, path: job.path.clone(), checkout: job.repo.checkout() })
     }
     // A checkout inside a generated folder has no target row, but still owns its files.
-    if git.is_some() && kind.generated() { checkout = job.path.clone() }
-    let unresolved = unread_link || job.unresolved && !git.is_some() && !bare
-    let bare_repo = if bare { job.path.clone() } else if unresolved || git.is_some() { "" } else { job.bare_repo.clone() }
-    if unresolved || bare { checkout = "" }
+    let repo: Repository = if unread_link { .Unread } else if git.is_some() { .Checkout(job.path.clone()) }
+        else if bare { .Bare(job.path.clone()) } else { job.repo.clone() }
     if selected && (!job.selected || git.is_some() || bare || unread_link) {
-        out.scopes.push(GitScope { path: job.path.clone(), checkout: checkout.clone(), bare_repo: bare_repo.clone(), unread: unresolved })
+        out.scopes.push(GitScope { path: job.path.clone(), repo: repo.clone() })
     }
     let packages = last_name(job.path) == "SourcePackages" && (names.contains("checkouts") || names.contains("repositories"))
     if !kind.generated() && target == job.target && !job.in_git && (packages || xcode_layout(names)) {
         target = w.next_id.fetch_add(1, .Relaxed)
         kind = if packages { .XcodePackages } else { .DerivedData }
-        out.targets.push(Target { id: target, parent: job.target, kind, path: job.path.clone(), checkout: checkout.clone() })
+        out.targets.push(Target { id: target, parent: job.target, kind, path: job.path.clone(), checkout: repo.checkout() })
     }
     if names.contains("Package.swift") { out.projects.push(job.path.clone()) }
     let here = last_name(job.path)
@@ -300,11 +315,11 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
         if e.failed { out.miss(target, selected, child(job.path, e.name)); continue }
         if e.elsewhere {
             let part = at
-            if e.dir {
+            if hides_borrower(e) {
                 let path = child(job.path, e.name)
-                if !selected && w.candidates.contains(path) {
+                if e.dir && !selected && w.candidates.contains(path) {
                     part = out.part(target, true)
-                    out.scopes.push(GitScope { path: path.clone(), unread: true })
+                    out.scopes.push(GitScope { path: path.clone() })
                 }
                 out.unread.push(path)
             }
@@ -331,12 +346,12 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
         if !kind.generated() && !in_git {
             if generated_kind(e.name, here, names) is .Some(made) {
                 let id = w.next_id.fetch_add(1, .Relaxed)
-                out.targets.push(Target { id, parent: target, kind: made, path: path.clone(), checkout: checkout.clone() })
-                mine.push(Work { path, selected, unresolved, bare_repo: bare_repo.clone(), target: id, kind: made, checkout: checkout.clone() })
+                out.targets.push(Target { id, parent: target, kind: made, path: path.clone(), checkout: repo.checkout() })
+                mine.push(Work { path, selected, repo: repo.clone(), target: id, kind: made })
                 continue
             }
         }
-        mine.push(Work { path, selected, unresolved, bare_repo: bare_repo.clone(), target, kind, checkout: checkout.clone(), in_git })
+        mine.push(Work { path, selected, repo: repo.clone(), target, kind, in_git })
     }
 }
 
