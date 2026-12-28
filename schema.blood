@@ -1,0 +1,103 @@
+namespace coroner
+
+/// Standalone so an installed binary can describe its own report without a scan.
+pub const REPORT_SCHEMA: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Coroner report v1",
+  "type": "object",
+  "required": ["version", "roots", "together", "apparent_bytes", "gaps", "local_snapshots", "unread", "targets", "coverage", "issues"],
+  "properties": {
+    "version": {"const": 1},
+    "roots": {"$ref": "#/$defs/paths"},
+    "together": {"$ref": "#/$defs/range"},
+    "apparent_bytes": {"$ref": "#/$defs/count"},
+    "gaps": {"$ref": "#/$defs/gaps"},
+    "local_snapshots": {"$ref": "#/$defs/optionalCount"},
+    "unread": {"$ref": "#/$defs/paths"},
+    "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}},
+    "coverage": {
+      "type": "object", "required": ["walk", "borrowers", "checks"],
+      "properties": {
+        "walk": {"$ref": "#/$defs/coverage", "description": "Traversal of the given roots, including skipped entries."},
+        "borrowers": {"$ref": "#/$defs/coverage", "description": "Discovery within these roots only. Unread paths can hide more borrowers."},
+        "checks": {"$ref": "#/$defs/coverage", "description": "Applicable Git, tracked file, process, owner existence and snapshot checks."}
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["check", "code", "path"],
+        "properties": {
+          "check": {"enum": ["walk", "lends_to", "git", "tracked_files", "owner.exists", "in_use_by", "local_snapshots"]},
+          "code": {"enum": ["unread", "elsewhere", "check_failed", "ambiguous_path"]},
+          "path": {"type": ["string", "null"], "description": "Affected path, containing root for elsewhere, or null for a scan-wide failure."}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "count": {"type": "integer", "minimum": 0},
+    "optionalCount": {"type": ["integer", "null"], "minimum": 0},
+    "paths": {"type": "array", "items": {"type": "string"}},
+    "coverage": {"enum": ["complete", "partial"]},
+    "check": {"enum": ["ok", "failed", "inapplicable"]},
+    "range": {
+      "type": "object", "required": ["at_least", "at_most"],
+      "properties": {"at_least": {"$ref": "#/$defs/count"}, "at_most": {"$ref": "#/$defs/count"}}
+    },
+    "gaps": {
+      "type": "object", "required": ["unreadable", "elsewhere"],
+      "properties": {"unreadable": {"$ref": "#/$defs/count"}, "elsewhere": {"$ref": "#/$defs/count"}}
+    },
+    "target": {
+      "type": "object",
+      "required": ["path", "kind", "inside", "files", "apparent_bytes", "frees_bytes", "owner", "nested_git", "lends_to", "git", "tracked_files", "in_use_by", "gaps", "checks"],
+      "properties": {
+        "path": {"type": "string"},
+        "kind": {"type": "string"},
+        "inside": {"type": ["string", "null"]},
+        "files": {"$ref": "#/$defs/count"},
+        "apparent_bytes": {"$ref": "#/$defs/count"},
+        "frees_bytes": {"$ref": "#/$defs/range"},
+        "owner": {
+          "type": "object", "required": ["path", "exists", "evidence", "branch"],
+          "properties": {
+            "path": {"type": ["string", "null"]},
+            "exists": {"type": ["boolean", "null"]},
+            "evidence": {"type": "string"},
+            "branch": {"type": ["string", "null"]}
+          }
+        },
+        "nested_git": {"$ref": "#/$defs/optionalCount"},
+        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}},
+        "git": {
+          "type": ["object", "null"],
+          "required": ["head", "changed", "untracked", "unchecked", "ignored", "unpushed", "unfinished", "locked"],
+          "properties": {
+            "head": {"type": "string"},
+            "changed": {"$ref": "#/$defs/count"},
+            "untracked": {"$ref": "#/$defs/count"},
+            "unchecked": {"$ref": "#/$defs/count"},
+            "ignored": {"$ref": "#/$defs/count"},
+            "unpushed": {"$ref": "#/$defs/count"},
+            "unfinished": {"type": ["string", "null"], "description": "Null in a Git result means no unfinished operation detected."},
+            "locked": {"type": "boolean"}
+          }
+        },
+        "tracked_files": {"$ref": "#/$defs/optionalCount"},
+        "in_use_by": {
+          "type": ["array", "null"], "items": {
+            "type": "object", "required": ["pid", "command"],
+            "properties": {"pid": {"$ref": "#/$defs/count"}, "command": {"type": "string"}}
+          }
+        },
+        "gaps": {"$ref": "#/$defs/gaps"},
+        "checks": {
+          "type": "object", "required": ["git", "tracked_files"],
+          "properties": {"git": {"$ref": "#/$defs/check"}, "tracked_files": {"$ref": "#/$defs/check"}}
+        }
+      }
+    }
+  }
+}
+"##

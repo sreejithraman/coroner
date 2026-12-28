@@ -2,12 +2,21 @@
 
 <p align="center"><b>Finds out what killed your disk space.</b><br>It examines the bodies. It never buries them.</p>
 
-`coroner` looks at the worktrees, checkouts and build folders on a Mac and reports what deleting each one would **really** free, who it belongs to, and who still depends on it. It is read-only, prints JSON, and is written in [Blood](https://github.com/anomalyco/blood).
+`coroner` gives cleanup agents versioned JSON evidence about disk use, ownership and dependencies on a Mac. It runs locally, read-only and noninteractively. The caller (for example, SreeStack's cleanup skill) owns ranking, approval and removal. Coroner never recommends deletion. It's written in [Blood](https://github.com/anomalyco/blood).
+
+## Agent quickstart
+
+Scan non-overlapping folders together, including every project that might borrow Git objects. Save the report outside those folders. Check the version and coverage before ranking by the lower bound, with paths breaking ties.
 
 ```sh
-coroner ~/Projects > report.json
-jq -r '.targets[] | [.frees_bytes.at_least, .kind, .path] | @tsv' report.json | head
+coroner --schema > schema.json &&
+coroner ~/Projects > report.json &&
+jq -e 'select(.version == 1 and .coverage != null) | {coverage, issues}' report.json &&
+jq -r '.targets | sort_by(-.frees_bytes.at_least, .path) | .[:10][]
+       | [.frees_bytes.at_least, .kind, .path] | @tsv' report.json
 ```
+
+**Exit 0 can include partial evidence.** Resolve relevant gaps independently or keep the folder. Even a complete scan cannot see borrowers outside the roots or tell whether a task has finished. Recheck before acting.
 
 ## `du` is an unreliable witness
 
@@ -33,22 +42,35 @@ A repository can read its Git objects out of another folder. Swift package build
 
 <br clear="right">
 
-## The report
+## Reading a v1 report
 
-| Field | What it tells you |
+`coroner FOLDER...` and `coroner --schema` each write one JSON object to stdout and exit 0. The latter returns this binary's JSON Schema (draft 2020-12) without scanning. `-h` and `--help` print help to stderr and exit 0. Invalid usage, missing paths, files and overlapping roots produce only stderr and exit 2. A stdout write error exits 1. Discard output on failure.
+
+Check `version` before parsing. In v1, ignore additional fields and treat unfamiliar diagnostics conservatively. Older v1 reports can lack `coverage`, `issues` and target `checks`. Treat missing diagnostics as unknown. Removing fields or changing their types or meaning requires a new version.
+
+Each part of `coverage` is `complete` or `partial` within its scope.
+
+| Part | What can make it partial |
 | --- | --- |
-| `frees_bytes` | What deleting the folder would free, as `at_least` and `at_most` |
-| `apparent_bytes` | What `du` would have told you |
-| `owner` | The repository, checkout or Xcode project, and the evidence for it |
-| `git` | Changed, untracked, ignored, unchecked and unpushed counts, and any unfinished merge or rebase |
-| `tracked_files` | Files Git tracks inside a build folder, which no build brings back |
-| `lends_to` | Folders that break if this one goes |
-| `in_use_by` | Your processes with files open there |
-| `gaps`, `unread` | What it could not read |
+| `walk` | A folder, entry or metadata path could not be read, or a mount or cloud item was skipped. Sizes cover observed entries only. |
+| `borrowers` | A path in `unread` could hide a borrower, including an unreadable Git alternates file beyond the roots. Known borrowers still appear. |
+| `checks` | An applicable Git, tracked-file, process, owner existence or local snapshot check could not answer. |
 
-**`null` means unknown, never "none".** If something unreadable could be hiding a borrower, `coroner` says so.
+Each `issues[]` entry names a `check`, a stable `code` and a `path`. `unread` identifies a path the walk or dependency search could not inspect. `elsewhere` names the root containing skipped entries. `check_failed` identifies an unavailable result, including tool errors, timeouts and warnings. `ambiguous_path` means process output could not rule out a match. A null issue path applies to the whole scan.
 
-**It never says "safe".** A finished folder and a paused one look the same on the slab. That call is yours.
+`roots` preserves argument order after resolving symlinks. `targets` lists roots, checkouts, worktrees and build folders by descending `frees_bytes.at_most`, then ascending path. A parent includes its children. Never sum the rows. Use `together` for all roots combined. All sizes are bytes. Local snapshots can delay actual recovery.
+
+| Target field | How to interpret it |
+| --- | --- |
+| `frees_bytes`, `apparent_bytes` | Lower and upper reclaim estimates, and allocated space counting clones in full |
+| `inside`, `files`, `gaps` | Enclosing target (null at the top), observed file count, and counts of unreadable and skipped entries |
+| `owner` | Best available path and evidence. Null `exists` means unconfirmed or unidentified. Null `branch` means no branch established, including a detached HEAD. |
+| `checks.git`, `checks.tracked_files` | `ok` accompanies a value. `failed` and `inapplicable` both accompany null. |
+| `git` | Checkouts and worktrees only. Includes changed, untracked, ignored and unchecked counts. Unpushed commits are relative to local remote-tracking refs. Null `unfinished` in a Git result means no operation detected. |
+| `tracked_files` | Generated folders with a known enclosing checkout only. Zero still leaves room for unique untracked work. |
+| `nested_git` | Observed nested repositories. Null when unreadable entries may hide the first one. |
+| `lends_to` | Borrowers and linked worktrees. With none observed, `[]` means complete borrower coverage in scope and null means incomplete coverage. |
+| `in_use_by` | Current user's observed processes. Null means unknown. An empty list cannot rule out paused work. |
 
 ## Install
 
@@ -60,13 +82,11 @@ blood build coroner.main --release -o coroner
 install -m 755 coroner ~/.local/bin/
 ```
 
-Scan the folders you might delete **together with** every folder that could borrow from them. It cannot see borrowers outside the scan, and will not warn you about them.
-
 ## Hands off the evidence
 
 Git runs inside a macOS sandbox that denies every write and all network access, so not even a repository's own filters can change anything. Nothing is fetched and no hook runs.
 
-`blood test` runs the tests. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
+`blood test` runs the Blood suite. Run `python3 tests/cli.py ./coroner` as a regular user to check the release binary against disposable fixtures. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
 
 ## Next of kin
 
