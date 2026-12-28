@@ -15,15 +15,24 @@ priv fn row(r: Report, path: str) -> u64 {
 priv fn tally(files: Vec<Shared>) -> Tally { let t = Tally {}; t.add_shared(files); t }
 
 test "a hard link frees its blocks only when every name goes" {
-    let one = Shared { ino: 1, links: 2, allocated: 100, private: 100, clone_id: 1, clones: 1 }
+    let one = Shared { device: 7, ino: 1, links: 2, allocated: 100, private: 100, clone_id: 1, clones: 1 }
     let half = tally([one])
     assert half.apparent == 100 && half.at_least == 0 && half.at_most == 0
     let both = tally([one, one])
     assert both.apparent == 100 && both.at_least == 100 && both.at_most == 100
 }
 
+test "equal inodes on different devices do not complete a hard link" {
+    let a = Shared { device: 7, ino: 42, links: 2, allocated: 100, private: 100, clone_id: 1, clones: 1 }
+    let b = Shared { device: 8, ..a }
+    let split = tally([a, b])
+    assert split.at_least == 0
+    assert split.at_most == 0
+    assert split.apparent == 200
+}
+
 test "clones free their shared blocks only when the last one goes" {
-    let a = Shared { ino: 1, links: 1, allocated: 100, private: 0, clone_id: 1, clones: 2 }
+    let a = Shared { device: 7, ino: 1, links: 1, allocated: 100, private: 0, clone_id: 1, clones: 2 }
     let b = Shared { ino: 2, ..a }
     let one = tally([a])
     assert one.apparent == 100 && one.at_least == 0 && one.at_most == 0
@@ -31,9 +40,82 @@ test "clones free their shared blocks only when the last one goes" {
     assert both.apparent == 200 && both.at_least == 0 && both.at_most == 100
 }
 
+test "equal clone IDs on different devices do not complete a clone group" {
+    let a = Shared { device: 7, ino: 41, links: 1, allocated: 100, private: 0, clone_id: 9, clones: 2 }
+    let b = Shared { device: 8, ino: 42, ..a }
+    let split = tally([a, b])
+    assert split.apparent == 200 && split.at_least == 0
+    assert split.at_most == 0
+}
+
+test "a skipped Git file leaves borrowers unknown without hiding known loans" {
+    let incomplete = hides_borrower(Entry { name: ".git", elsewhere: true })
+    assert incomplete
+    assert !hides_borrower(Entry { name: "plain", elsewhere: true })
+    assert hides_borrower(Entry { name: "folder", dir: true, elsewhere: true })
+    assert lent([], incomplete) is .None
+    assert lent(["known"], incomplete) == Option.Some(["known"])
+}
+
+test "missing sharing keys leave a gap only where grouping needs them" {
+    assert Entry { links: 2 }.missing_identity()
+    assert Entry { clones: 2, device: 1, ino: 3 }.missing_identity()
+    assert !Entry { links: 2, device: 1, ino: 3 }.missing_identity()
+    assert !Entry {}.missing_identity()
+}
+
+test "unknown devices or inodes never join hard links" {
+    let a = Shared { device: 7, ino: 42, links: 2, allocated: 100, private: 100, clone_id: 1, clones: 1 }
+    for unknown in [Shared { device: 0, ..a }, Shared { ino: 0, ..a }] {
+        let t = tally([unknown, unknown])
+        assert t.apparent == 200 && t.at_least == 0 && t.at_most == 0
+    }
+}
+
+test "unknown identities keep private bytes without completing clone groups" {
+    let a = Shared { device: 7, ino: 41, links: 1, allocated: 100, private: 10, clone_id: 9, clones: 2 }
+    for unknown in [Shared { device: 0, ..a }, Shared { clone_id: 0, ..a }] {
+        let t = tally([unknown, Shared { ino: 42, ..unknown }])
+        assert t.apparent == 200 && t.at_least == 20 && t.at_most == 20
+    }
+}
+
+test "a missing inode cannot stand in for two clone members" {
+    let a = Shared { device: 7, ino: 0, links: 1, allocated: 100, private: 0, clone_id: 9, clones: 2 }
+    let t = tally([a, a])
+    assert t.apparent == 200 && t.at_least == 0 && t.at_most == 0
+}
+
 test "a clone that changed gives a range" {
-    let t = tally([Shared { ino: 1, links: 1, allocated: 100, private: 25, clone_id: 1, clones: 1 }])
+    let t = tally([Shared { device: 7, ino: 1, links: 1, allocated: 100, private: 25, clone_id: 1, clones: 1 }])
     assert t.at_least == 25 && t.at_most == 100
+}
+
+test "bulk attributes identify files on the device reported by stat" {
+    provide { std.sys.Host, std.os.Libc, Folder } {
+        let dir = std.r#test.TempDir.with_prefix("coroner")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.path()
+        std.sys.write_text("$path/data", "test")?
+        let st = std.os.lstat("$path/data")?
+        let entries = list_folder(path)?
+        assert entries.len() == 1
+        let e = entries[0]
+        assert e.name == "data" && !e.failed && !e.dir
+        assert e.device != 0 && e.device.to_u64() == std.sys.stat_dev(st)
+        assert e.ino != 0 && e.ino == std.sys.stat_ino(st)
+        assert e.mtime_ms == Option.Some(std.sys.stat_meta(st).modified.ns / 1_000_000)
+    }
+}
+
+test "activity keeps a known time across missing observations and nested tallies" {
+    let parent = Tally {}
+    parent.activity.include(.Some(-2000))
+    let nested = Tally { activity: Activity { newest_mtime_ms: .Some(-1000), missing_mtimes: 2 } }
+    parent.add(nested)
+    parent.add(Tally { activity: Activity { missing_mtimes: 1 } })
+    assert parent.activity.newest_mtime_ms == Option.Some(-1000)
+    assert parent.activity.missing_mtimes == 3
 }
 
 test "the path hash matches Xcode's" {

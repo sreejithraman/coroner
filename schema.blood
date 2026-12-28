@@ -1,0 +1,211 @@
+namespace coroner
+
+/// Standalone so an installed binary can describe its own report without a scan.
+pub const REPORT_SCHEMA: str = r##"{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Coroner report v1",
+  "type": "object",
+  "required": ["version", "scan_ms", "activity", "comparison", "roots", "together", "apparent_bytes", "gaps", "local_snapshots", "unread", "targets", "coverage", "issues", "selection"],
+  "properties": {
+    "version": {"const": 1},
+    "scan_ms": {"type": "integer", "description": "Scan start in Unix milliseconds. A walk is not atomic."},
+    "activity": {"$ref": "#/$defs/activity"},
+    "comparison": {"$ref": "#/$defs/comparison"},
+    "selection": {"$ref": "#/$defs/selection"},
+    "roots": {"$ref": "#/$defs/paths"},
+    "together": {"$ref": "#/$defs/range"},
+    "apparent_bytes": {"$ref": "#/$defs/count"},
+    "gaps": {"$ref": "#/$defs/gaps"},
+    "local_snapshots": {"$ref": "#/$defs/optionalCount"},
+    "unread": {"$ref": "#/$defs/paths"},
+    "targets": {"type": "array", "items": {"$ref": "#/$defs/target"}},
+    "coverage": {
+      "type": "object", "required": ["walk", "borrowers", "checks"],
+      "properties": {
+        "walk": {"$ref": "#/$defs/coverage", "description": "Traversal of the given roots, including skipped entries."},
+        "borrowers": {"$ref": "#/$defs/coverage", "description": "Discovery within these roots only. Unread paths can hide more borrowers."},
+        "checks": {"$ref": "#/$defs/coverage", "description": "Applicable Git, tracked file, candidate Git, worktree registration, process, owner existence and snapshot checks."}
+      }
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object", "required": ["check", "code", "path"],
+        "properties": {
+          "check": {"enum": ["walk", "lends_to", "git", "tracked_files", "owner.exists", "in_use_by", "local_snapshots", "candidate_git", "worktrees"]},
+          "code": {"enum": ["unread", "elsewhere", "partial_store", "check_failed", "ambiguous_path"]},
+          "path": {"type": ["string", "null"], "description": "Affected path, containing root for elsewhere, or null for a scan-wide failure."}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "identity": {
+      "type": ["object", "null"], "required": ["device", "inode"],
+      "description": "Observed directory device and inode, null if unavailable. IDs may be reused.",
+      "properties": {"device": {"type": "integer", "minimum": 1}, "inode": {"type": "integer", "minimum": 1}}
+    },
+    "activity": {
+      "type": "object", "required": ["newest_mtime_ms", "missing_mtimes"],
+      "description": "Non-directory entries observed in this scope. Check gaps too. Times can be preserved or reset.",
+      "properties": {
+        "newest_mtime_ms": {"type": ["integer", "null"], "description": "Latest observed modification time in Unix milliseconds, null if none observed."},
+        "missing_mtimes": {"$ref": "#/$defs/count", "description": "Observed entries lacking a usable time."}
+      }
+    },
+    "comparison": {
+      "type": ["object", "null"],
+      "description": "Null without --since. Same resolved roots and candidate union only. Values in scan, selection and before are previous values of changed fields. Compare with current evidence. Never sum nested rows.",
+      "required": ["previous_scan_ms", "unavailable", "scan", "selection", "replaced_candidates", "targets"],
+      "properties": {
+        "previous_scan_ms": {"type": ["integer", "null"], "description": "Prior start in Unix milliseconds, null for undated v1."},
+        "unavailable": {"type": "array", "description": "Evidence absent in older v1 reports, excluded from differences.", "items": {"type": "string"}},
+        "replaced_candidates": {"$ref": "#/$defs/paths", "description": "Selected paths with two different known directory identities."},
+        "scan": {
+          "type": "object", "properties": {
+            "activity": {"$ref": "#/properties/activity"},
+            "together": {"$ref": "#/properties/together"},
+            "apparent_bytes": {"$ref": "#/properties/apparent_bytes"},
+            "gaps": {"$ref": "#/properties/gaps"},
+            "local_snapshots": {"$ref": "#/properties/local_snapshots"},
+            "unread": {"$ref": "#/properties/unread"},
+            "coverage": {"$ref": "#/properties/coverage"},
+            "issues": {
+              "type": "array", "description": "Earlier v1 diagnostics can include unfamiliar check names and codes.",
+              "items": {
+                "type": "object", "required": ["check", "code", "path"],
+                "properties": {"check": {"type": "string"}, "code": {"type": "string"}, "path": {"type": ["string", "null"]}}
+              }
+            }
+          }
+        },
+        "selection": {"type": "object", "$ref": "#/$defs/selectionFields"},
+        "targets": {
+          "type": "array", "description": "Changed target rows by path. Unobserved means the current walk has gaps. Previously unobserved includes unknown previous coverage. Disappearance is not proof of deletion.",
+          "items": {
+            "type": "object", "required": ["path", "status", "before"],
+            "properties": {
+              "path": {"type": "string"},
+              "status": {"enum": ["changed", "replaced", "added", "disappeared", "unobserved", "previously_unobserved"]},
+              "before": {"type": "object", "$ref": "#/$defs/targetFields"}
+            }
+          }
+        }
+      }
+    },
+    "count": {"type": "integer", "minimum": 0},
+    "optionalCount": {"type": ["integer", "null"], "minimum": 0},
+    "paths": {"type": "array", "items": {"type": "string"}},
+    "coverage": {"enum": ["complete", "partial"]},
+    "check": {"enum": ["ok", "failed", "inapplicable"]},
+    "range": {
+      "type": "object", "required": ["at_least", "at_most"],
+      "properties": {"at_least": {"$ref": "#/$defs/count"}, "at_most": {"$ref": "#/$defs/count"}}
+    },
+    "gaps": {
+      "type": "object", "required": ["unreadable", "elsewhere"],
+      "properties": {"unreadable": {"$ref": "#/$defs/count"}, "elsewhere": {"$ref": "#/$defs/count"}}
+    },
+    "pathGit": {
+      "type": "object",
+      "required": ["path", "checkout", "check", "files"],
+      "properties": {
+        "path": {"type": "string"},
+        "checkout": {"type": ["string", "null"]},
+        "check": {"$ref": "#/$defs/check"},
+        "files": {
+          "type": ["object", "null"], "required": ["tracked", "untracked", "ignored"],
+          "properties": {
+            "tracked": {"$ref": "#/$defs/count"},
+            "untracked": {"$ref": "#/$defs/count"},
+            "ignored": {"$ref": "#/$defs/count"}
+          }
+        }
+      }
+    },
+    "selection": {
+      "type": ["object", "null"],
+      "required": ["paths", "activity", "identities", "files", "apparent_bytes", "together", "gaps", "lends_to", "git", "outside_worktrees"],
+      "$ref": "#/$defs/selectionFields",
+      "properties": {
+        "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "uniqueItems": true}
+      }
+    },
+    "selectionFields": {
+      "properties": {
+        "activity": {"$ref": "#/$defs/activity"},
+        "identities": {
+          "type": "array", "minItems": 1, "description": "One entry per resolved candidate, including folders without target rows.",
+          "items": {
+            "type": "object", "required": ["path", "identity"],
+            "properties": {"path": {"type": "string"}, "identity": {"$ref": "#/$defs/identity"}}
+          }
+        },
+        "git": {"type": "array", "items": {"$ref": "#/$defs/pathGit"}},
+        "outside_worktrees": {"type": ["array", "null"], "items": {"type": "string"}},
+        "files": {"$ref": "#/$defs/count"},
+        "apparent_bytes": {"$ref": "#/$defs/count"},
+        "together": {"$ref": "#/$defs/range"},
+        "gaps": {"$ref": "#/$defs/gaps"},
+        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}, "description": "Surviving borrowers. Check partial_store issues for selected subdirectories within borrowed stores. Null when no borrower is known and discovery or attribution is incomplete."}
+      }
+    },
+    "target": {
+      "type": "object",
+      "required": ["path", "identity", "activity", "kind", "inside", "files", "apparent_bytes", "frees_bytes", "owner", "nested_git", "lends_to", "git", "tracked_files", "in_use_by", "gaps", "checks"],
+      "$ref": "#/$defs/targetFields",
+      "properties": {
+        "path": {"type": "string"}
+      }
+    },
+    "targetFields": {
+      "properties": {
+        "identity": {"$ref": "#/$defs/identity"},
+        "activity": {"$ref": "#/$defs/activity"},
+        "kind": {"type": "string"},
+        "inside": {"type": ["string", "null"]},
+        "files": {"$ref": "#/$defs/count"},
+        "apparent_bytes": {"$ref": "#/$defs/count"},
+        "frees_bytes": {"$ref": "#/$defs/range"},
+        "owner": {
+          "type": "object", "required": ["path", "exists", "evidence", "branch"],
+          "properties": {
+            "path": {"type": ["string", "null"]},
+            "exists": {"type": ["boolean", "null"]},
+            "evidence": {"type": "string"},
+            "branch": {"type": ["string", "null"]}
+          }
+        },
+        "nested_git": {"$ref": "#/$defs/optionalCount"},
+        "lends_to": {"type": ["array", "null"], "items": {"type": "string"}},
+        "git": {
+          "type": ["object", "null"],
+          "required": ["head", "changed", "untracked", "unchecked", "ignored", "unpushed", "unfinished", "locked"],
+          "properties": {
+            "head": {"type": "string"},
+            "changed": {"$ref": "#/$defs/count"},
+            "untracked": {"$ref": "#/$defs/count"},
+            "unchecked": {"$ref": "#/$defs/count"},
+            "ignored": {"$ref": "#/$defs/count"},
+            "unpushed": {"$ref": "#/$defs/count"},
+            "unfinished": {"type": ["string", "null"], "description": "Null in a Git result means no unfinished operation detected."},
+            "locked": {"type": "boolean"}
+          }
+        },
+        "tracked_files": {"$ref": "#/$defs/optionalCount"},
+        "in_use_by": {
+          "type": ["array", "null"], "items": {
+            "type": "object", "required": ["pid", "command"],
+            "properties": {"pid": {"$ref": "#/$defs/count"}, "command": {"type": "string"}}
+          }
+        },
+        "gaps": {"$ref": "#/$defs/gaps"},
+        "checks": {
+          "type": "object", "required": ["git", "tracked_files"],
+          "properties": {"git": {"$ref": "#/$defs/check"}, "tracked_files": {"$ref": "#/$defs/check"}}
+        }
+      }
+    }
+  }
+}
+"##

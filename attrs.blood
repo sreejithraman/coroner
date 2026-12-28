@@ -5,8 +5,8 @@ namespace coroner
 @repr(C) @derive(Copy) priv struct Want {
     groups: u16 = 5
     reserved: u16 = 0
-    /// Returned attributes, error, name, object type, flags and inode.
-    common: u32 = 0xA204_0009
+    /// Returned attributes, error, name, device, object type, modification time, flags and inode.
+    common: u32 = 0xA204_040B
     volume: u32 = 0
     /// Mount status.
     dir: u32 = 0x4
@@ -33,7 +33,9 @@ pub struct Entry {
     dir: bool = false
     /// Another volume is mounted here, or the contents are not on this disk.
     elsewhere: bool = false
+    device: u32 = 0
     ino: u64 = 0
+    mtime_ms: Option<i64> = .None
     links: u32 = 1
     allocated: u64 = 0
     /// Bytes no other file shares.
@@ -63,7 +65,17 @@ priv fn entry_at(raw: [u8], start: u64) -> Entry {
         e.name = std.text.from_utf8_lossy(raw[from..from + len])
         at += 8
     }
+    if (common & 0x2) != 0 { e.device = u32_at(raw, mut at) }
     if (common & 0x8) != 0 { e.dir = u32_at(raw, mut at) == 2 } else { e.failed = true }
+    if (common & 0x400) != 0 {
+        // Darwin timespec is two signed 64-bit words, packed on four-byte boundaries.
+        let seconds = std.bytes.load_i64_le(raw, at)
+        let nanos = std.bytes.load_i64_le(raw, at + 8)
+        if seconds >= -9_223_372_036_854_775 && seconds < 9_223_372_036_854_775 && nanos >= 0 && nanos < 1_000_000_000 {
+            e.mtime_ms = .Some(seconds * 1000 + nanos / 1_000_000)
+        }
+        at += 16
+    }
     if (common & 0x4_0000) != 0 { e.elsewhere = (u32_at(raw, mut at) & DATALESS) != 0 }
     if (common & 0x200_0000) != 0 { e.ino = u64_at(raw, mut at) }
     if (dir & 0x4) != 0 { if u32_at(raw, mut at) != 0 { e.elsewhere = true } }

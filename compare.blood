@@ -1,0 +1,252 @@
+/// Compare evidence only. No filesystem access to paths from the previous report.
+namespace coroner
+
+@derive(std.Json) @std.Json(transparent) pub struct Evidence { @std.Json(raw) value: str }
+
+@derive(std.Json) pub struct TargetChange {
+    path: str
+    status: str
+    before: Map<str, Evidence> = Map.new()
+}
+
+@derive(std.Json) pub struct Comparison {
+    previous_scan_ms: Option<i64>
+    unavailable: Vec<str> = []
+    scan: Map<str, Evidence> = Map.new()
+    selection: Map<str, Evidence> = Map.new()
+    replaced_candidates: Vec<str> = []
+    targets: Vec<TargetChange> = []
+}
+
+@derive(std.Json) pub struct Output {
+    @std.Json(flatten) report: Report
+    comparison: Option<Comparison>
+}
+
+/// The typed decoder supplies defaults for omitted fields, including null for Option.
+/// Check their presence separately so a missing observation never becomes an empty one.
+priv fn evidence_fields(doc: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let dated = doc.get_field("scan_ms")?.is_some()
+    let diagnostics = doc.get_field("coverage")?.is_some()
+    if dated != doc.opt_field("scan_ms")?.is_some() || dated != doc.get_field("activity")?.is_some() { return false }
+    if diagnostics != doc.get_field("issues")?.is_some() || dated && !diagnostics { return false }
+    let _ = doc.field("local_snapshots")?
+    if dated {
+        let _ = doc.field("selection")?
+        check_activity(doc)?
+    }
+    if diagnostics {
+        if doc.field("coverage")?.field("walk")?.as_str()? == "" { return false }
+        let issues = doc.field("issues")?
+        while issues.next_elem()? is .Some(issue) {
+            let _ = issue.field("code")?
+            let _ = issue.field("path")?
+        }
+    }
+    let rows = doc.field("targets")?
+    while rows.next_elem()? is .Some(row) {
+        if dated != row.get_field("identity")?.is_some() || diagnostics != row.get_field("checks")?.is_some() { return false }
+        if dated { check_activity(row)? }
+        for k in ["inside", "nested_git", "lends_to", "git", "tracked_files", "in_use_by"] { let _ = row.field(k)? }
+        let owner = row.field("owner")?
+        for k in ["path", "exists", "evidence", "branch"] { let _ = owner.field(k)? }
+        if row.opt_field("git")? is .Some(git) { let _ = git.field("unfinished")? }
+    }
+    if doc.opt_field("selection")? is .Some(s) {
+        let _ = s.field("lends_to")?
+        let _ = s.field("outside_worktrees")?
+        if dated {
+            check_activity(s)?
+            let ids = s.field("identities")?
+            while ids.next_elem()? is .Some(entry) { let _ = entry.field("identity")? }
+        }
+        let scopes = s.field("git")?
+        while scopes.next_elem()? is .Some(g) {
+            let _ = g.field("checkout")?
+            let _ = g.field("files")?
+        }
+    }
+    true
+}
+
+priv fn check_activity(scope: std.json.Cursor) fails { std.json.Bad } {
+    let activity = scope.field("activity")?
+    let _ = activity.field("newest_mtime_ms")?
+    let _ = activity.field("missing_mtimes")?
+}
+
+priv fn valid_coverage(value: str) -> bool { value == "complete" || value == "partial" }
+
+priv fn valid_check(value: str, known: bool) -> bool {
+    if known { value == "ok" } else { value == "failed" || value == "inapplicable" }
+}
+
+priv fn valid_identity(id: Option<DirectoryId>) -> bool {
+    if id is .Some(n) { n.device != 0 && n.inode != 0 } else { true }
+}
+
+/// v1 added diagnostics, then selection, then time and identity. Accept those generations.
+priv fn consistent(r: Report) -> bool {
+    let dated = r.scan_ms.is_some()
+    let diagnostics = r.coverage.walk != ""
+    if dated != r.activity.is_some() || r.together.at_least > r.together.at_most { return false }
+    if diagnostics && (!valid_coverage(r.coverage.walk) || !valid_coverage(r.coverage.borrowers) || !valid_coverage(r.coverage.checks)) { return false }
+    if r.coverage.walk == "complete" {
+        let none = Gaps { unreadable: 0, elsewhere: 0 }
+        if r.gaps != none { return false }
+        for row in r.targets { if row.gaps != none { return false } }
+        if r.selection is .Some(s) && s.gaps != none { return false }
+        for issue in r.issues { if issue.check == "walk" { return false } }
+    }
+    if r.coverage.borrowers == "complete" && !r.unread.is_empty() { return false }
+    let partial = r.coverage.borrowers == "partial"
+    let seen: Map<str, Option<DirectoryId>> = Map.new()
+    for row in r.targets {
+        if !contains_path(r.roots, row.path) || row.path != std.path.normalize(row.path) || seen.contains(row.path) { return false }
+        seen.insert(row.path.clone(), row.identity)
+        if partial && row.lends_to is .Some(found) && found.is_empty() { return false }
+        if row.frees_bytes.at_least > row.frees_bytes.at_most || dated != row.activity.is_some() || !valid_identity(row.identity) { return false }
+        if diagnostics && (!valid_check(row.checks.git, row.git.is_some()) || !valid_check(row.checks.tracked_files, row.tracked_files.is_some())) { return false }
+    }
+    for root in r.roots { if !seen.contains(root) { return false } }
+    if r.selection is .Some(s) {
+        if partial && s.lends_to is .Some(found) && found.is_empty() { return false }
+        if s.paths.is_empty() || s.together.at_least > s.together.at_most || dated != s.activity.is_some() { return false }
+        let scopes: Set<str> = Set.new()
+        for g in s.git {
+            if !valid_check(g.check, g.files.is_some()) || g.path != std.path.normalize(g.path) || !contains_path(s.paths, g.path) || !scopes.insert(g.path.clone()) { return false }
+        }
+        for path in s.paths { if !scopes.contains(path) { return false } }
+        if !dated { return s.identities.is_empty() }
+        let ids: Vec<str> = []
+        for entry in s.identities {
+            if !valid_identity(entry.identity) { return false }
+            if seen.lookup(entry.path) is .Some(id) && id != entry.identity { return false }
+            ids.push(entry.path.clone())
+        }
+        if sorted(ids) != sorted(s.paths) { return false }
+    }
+    true
+}
+
+pub fn previous(path: str, roots: Vec<str>, candidates: Vec<str>) -> std.Result<Report, str> needs { std.sys.Fs } {
+    let info = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read --since report") }
+    if info.kind != .File { return .Err("--since requires a regular file") }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return .Err("cannot read --since report") }
+    let version = try { std.json.Cursor.new(bytes).field("version")?.as_u64()? } catch {
+        std.json.Bad { .. } => return .Err("invalid --since report or missing version")
+    }
+    if version != 1 { return .Err("unsupported --since report version $version") }
+    let old = try {
+        let r = std.json.decode_bytes<Report>(bytes)?
+        if !evidence_fields(std.json.Cursor.new(bytes))? { return .Err("invalid --since report fields") }
+        r
+    } catch {
+        std.json.Bad { .. } => return .Err("invalid --since v1 report")
+    }
+    if sorted(old.roots) != sorted(roots) { return .Err("--since roots differ") }
+    let paths: Vec<str> = if old.selection is .Some(s) { s.paths.clone() } else { [] }
+    paths.sort()
+    if paths != candidates { return .Err("--since candidates differ") }
+    if !consistent(old) { return .Err("invalid --since v1 evidence") }
+    .Ok(old)
+}
+
+/// Retain just the old values of differing fields. The new ones are in the report.
+priv fn change<T: Eq + std.Json>(mut out: Map<str, Evidence>, key: str, a: T, b: T) {
+    if a != b { out.insert(key.clone(), Evidence { value: std.json.encode(a) }) }
+}
+
+priv fn sorted<T: std.Ord + std.Clone>(items: Vec<T>) -> Vec<T> {
+    let out = items.clone()
+    out.sort()
+    out
+}
+
+priv fn ordered<T: std.Ord + std.Clone>(items: Option<Vec<T>>) -> Option<Vec<T>> {
+    if items is .Some(values) { .Some(sorted(values)) } else { .None }
+}
+
+priv fn replaced(a: Option<DirectoryId>, b: Option<DirectoryId>) -> bool {
+    a.is_some() && b.is_some() && a != b
+}
+
+priv fn compare_row(a: Row, b: Row) -> TargetChange {
+    let before: Map<str, Evidence> = Map.new()
+    if a.activity.is_some() {
+        change(mut before, "identity", a.identity, b.identity)
+        change(mut before, "activity", a.activity, b.activity)
+    }
+    change(mut before, "kind", a.kind, b.kind)
+    change(mut before, "inside", a.inside, b.inside)
+    change(mut before, "owner", a.owner, b.owner)
+    change(mut before, "files", a.files, b.files)
+    change(mut before, "apparent_bytes", a.apparent_bytes, b.apparent_bytes)
+    change(mut before, "frees_bytes", a.frees_bytes, b.frees_bytes)
+    change(mut before, "gaps", a.gaps, b.gaps)
+    change(mut before, "nested_git", a.nested_git, b.nested_git)
+    change(mut before, "git", a.git, b.git)
+    change(mut before, "tracked_files", a.tracked_files, b.tracked_files)
+    if a.checks.git != "" { change(mut before, "checks", a.checks, b.checks) }
+    change(mut before, "in_use_by", ordered(a.in_use_by), ordered(b.in_use_by))
+    change(mut before, "lends_to", ordered(a.lends_to), b.lends_to)
+    let status = if replaced(a.identity, b.identity) { "replaced" } else { "changed" }
+    TargetChange { path: a.path.clone(), status, before }
+}
+
+priv fn compare_selection(a: Selection, b: Selection, mut diff: Comparison) {
+    let ids = sorted(a.identities)
+    if !ids.is_empty() { change(mut diff.selection, "identities", ids, b.identities) }
+    for i in 0..ids.len() {
+        if replaced(ids[i].identity, b.identities[i].identity) { diff.replaced_candidates.push(ids[i].path.clone()) }
+    }
+    change(mut diff.selection, "git", sorted(a.git), b.git)
+    if a.activity.is_some() { change(mut diff.selection, "activity", a.activity, b.activity) }
+    change(mut diff.selection, "files", a.files, b.files)
+    change(mut diff.selection, "apparent_bytes", a.apparent_bytes, b.apparent_bytes)
+    change(mut diff.selection, "together", a.together, b.together)
+    change(mut diff.selection, "gaps", a.gaps, b.gaps)
+    change(mut diff.selection, "lends_to", ordered(a.lends_to), b.lends_to)
+    change(mut diff.selection, "outside_worktrees", ordered(a.outside_worktrees), b.outside_worktrees)
+}
+
+/// The current scan is already ordered by query and evaluate.
+priv fn compare(old: Report, current: Report) -> Comparison {
+    let diff = Comparison { previous_scan_ms: old.scan_ms }
+    if old.scan_ms is .None {
+        diff.unavailable.push("scan_ms")
+        diff.unavailable.push("identity")
+        diff.unavailable.push("activity")
+    } else { change(mut diff.scan, "activity", old.activity, current.activity) }
+    change(mut diff.scan, "together", old.together, current.together)
+    change(mut diff.scan, "apparent_bytes", old.apparent_bytes, current.apparent_bytes)
+    change(mut diff.scan, "gaps", old.gaps, current.gaps)
+    change(mut diff.scan, "local_snapshots", old.local_snapshots, current.local_snapshots)
+    change(mut diff.scan, "unread", sorted(old.unread), current.unread)
+    if old.coverage.walk == "" {
+        diff.unavailable.push("coverage")
+        diff.unavailable.push("issues")
+        diff.unavailable.push("checks")
+    } else {
+        change(mut diff.scan, "coverage", old.coverage, current.coverage)
+        change(mut diff.scan, "issues", sorted(old.issues), current.issues)
+    }
+    if old.selection is .Some(a) && current.selection is .Some(b) { compare_selection(a, b, mut diff) }
+    let index: Map<str, u64> = Map.new()
+    for i in 0..old.targets.len() { index.insert(old.targets[i].path.clone(), i) }
+    for row in current.targets {
+        if index.remove(row.path) is .Some(i) {
+            let delta = compare_row(old.targets[i], row)
+            if !delta.before.is_empty() { diff.targets.push(move delta) }
+        } else {
+            let status = if old.coverage.walk == "complete" { "added" } else { "previously_unobserved" }
+            diff.targets.push(TargetChange { path: row.path.clone(), status })
+        }
+    }
+    for path in index.keys_view() {
+        let status = if current.coverage.walk == "complete" { "disappeared" } else { "unobserved" }
+        diff.targets.push(TargetChange { path: path.clone(), status })
+    }
+    diff.targets.sort_by { (a: TargetChange, b: TargetChange) -> Ordering => a.path.cmp(b.path) }
+    diff
+}

@@ -2,12 +2,55 @@
 
 <p align="center"><b>Finds out what killed your disk space.</b><br>It examines the bodies. It never buries them.</p>
 
-`coroner` looks at the worktrees, checkouts and build folders on a Mac and reports what deleting each one would **really** free, who it belongs to, and who still depends on it. It is read-only, prints JSON, and is written in [Blood](https://github.com/anomalyco/blood).
+`coroner` gives cleanup agents versioned JSON evidence about disk use, ownership and dependencies on a Mac. It runs locally, read-only and noninteractively. The caller (for example, SreeStack's cleanup skill) owns ranking, approval and removal. Coroner never recommends deletion. It's written in [Blood](https://github.com/anomalyco/blood).
+
+## Agent quickstart
+
+Scan non-overlapping folders together, including every project that might borrow Git objects. Save the report outside those folders. Check the version and coverage before ranking by the lower bound, with paths breaking ties.
 
 ```sh
-coroner ~/Projects > report.json
-jq -r '.targets[] | [.frees_bytes.at_least, .kind, .path] | @tsv' report.json | head
+coroner --schema > schema.json &&
+coroner ~/Projects > report.json &&
+jq -e 'select(.version == 1 and .coverage != null) | {coverage, issues}' report.json &&
+jq -r '.targets | sort_by(-.frees_bytes.at_least, .path) | .[:10][]
+       | [.frees_bytes.at_least, .kind, .path] | @tsv' report.json
 ```
+
+**Exit 0 can include partial evidence.** Resolve relevant gaps independently or keep the folder. Even a complete scan cannot see borrowers outside the roots or tell whether a task has finished. Recheck before acting.
+
+## Evaluate a set of folders
+
+Keep potential borrowers in the scan. Repeat `--candidate PATH` to ask about any folders at or below the explicit roots, including folders without target rows.
+
+```sh
+coroner ~/Projects --candidate ~/Projects/app/.build --candidate ~/Projects/cache > query.json &&
+jq '{roots, coverage, issues, unread, selection}' query.json
+```
+
+Paths resolve from the working directory. A missing directory, file or symlink resolving outside the roots rejects the entire query with exit 2. `selection.paths` lists resolved paths in ascending order. Aliases collapse and a parent covers its children. With no candidates, `selection` is null.
+
+- `selection.together` recomputes the range across the union. Two names for one hard-linked file can each free zero alone and release its blocks once together. `files`, `apparent_bytes` and `gaps` inside `selection` also describe the union. Top-level totals, targets and gaps still cover all roots.
+- `selection.lends_to` identifies surviving repositories within the scan that read objects from the selection, including through other repositories. It excludes selected borrowers. Check the whole scan’s `coverage.borrowers` even when the selection has no gaps. Known paths survive partial coverage. With none found, partial coverage gives null and complete coverage gives `[]`. Also check for `partial_store` issues. A selection inside a borrowed object store (such as its pack directory) can affect borrowers even when whole-store discovery is complete. Git cannot identify dependencies on individual packs here, so the selection retains known borrowers or reports null.
+- `selection.git[]` gives each selected path and nested repository its own check. For a checkout, `files` counts tracked index entries, untracked files and ignored files under that path. Git treats names literally. Counts from different repositories can overlap. `files` is null when the check failed or no checkout applies. See `check` and `candidate_git` issues.
+- `selection.outside_worktrees` lists paths Git registers beyond the scan for the relevant repositories. These are leads only. Coroner never adds them to the walk. Registrations can be stale. Check `worktrees` issues and selection gaps for missing evidence. If either prevents a full result and no leads were found, the list is null.
+
+## Recheck the same scope
+
+Save reports outside the scan. Repeat the roots and candidates explicitly.
+
+```sh
+coroner --candidate ~/Projects/cache ~/Projects > previous.json &&
+coroner --candidate ~/Projects/cache ~/Projects --since previous.json > current.json &&
+jq '{scan_ms, coverage, comparison}' current.json
+```
+
+`--since` reads one regular file. Coroner stores no history and never follows paths from that file. Order and aliases can change. The resolved root set and collapsed candidate set must match. A missing requested folder, different scope, unreadable or malformed report, or unsupported version gives stderr and exit 2. A report with a comparison can be the next input. Previous comparisons and scan time never count as changes.
+
+- `scan_ms` is the start time in Unix milliseconds. `activity.newest_mtime_ms` is the latest observed modification time of non-directory entries, in the same units, for all roots, a target or the candidate union. Null means no time was observed. Check `activity.missing_mtimes` for observed entries without times and `gaps` for skipped entries. Times can be preserved, reset or in the future. They cannot establish last use.
+- Target `identity` and `selection.identities[]` give directory device and inode, including arbitrary candidates. Null identity means unavailable. Preserve integer precision. A changed pair at one path gives `replaced` or a path in `replaced_candidates`. Devices can be remounted and IDs reused. A scan is not atomic.
+- `comparison` is null without `--since`. Otherwise `scan`, `selection` and each target’s `before` hold **old values of changed fields only**. Look up current values in the new report. An absent key means no observed difference for that field. A present null is the actual prior null. Compare the two `together` ranges directly for each scope. Never sum target changes.
+- `comparison.targets` lists differences in path order. Matched rows are `changed` or `replaced`. A one-sided row is `added` or `disappeared` only when the walk missing it was complete. Otherwise it is `previously_unobserved` or `unobserved`, respectively. A target can lose its classification while the directory remains. A disappearance never proves deletion.
+- `previous_scan_ms` is null for undated v1 input. `unavailable` lists older v1 evidence excluded from comparison. Without prior walk coverage, new rows are `previously_unobserved`. Empty differences mean only that the comparable observations agree. Check both scans for gaps, failed probes and unknown identities.
 
 ## `du` is an unreliable witness
 
@@ -33,22 +76,35 @@ A repository can read its Git objects out of another folder. Swift package build
 
 <br clear="right">
 
-## The report
+## Reading a v1 report
 
-| Field | What it tells you |
+`coroner FOLDER...` and `coroner --schema` each write one JSON object to stdout and exit 0. The latter returns this binary's JSON Schema (draft 2020-12) without scanning. `-h` and `--help` print help to stderr and exit 0. Invalid usage, missing paths, files and overlapping roots produce only stderr and exit 2. A stdout write error exits 1. Discard output on failure.
+
+Check `version` before parsing. In v1, ignore additional fields and treat unfamiliar diagnostics conservatively. Older v1 reports can lack `selection`, `coverage`, `issues`, target `checks`, `scan_ms`, `activity`, directory identities and `comparison`. Treat missing diagnostics as unknown. Removing fields or changing their types or meaning requires a new version.
+
+Each part of `coverage` is `complete` or `partial` within its scope.
+
+| Part | What can make it partial |
 | --- | --- |
-| `frees_bytes` | What deleting the folder would free, as `at_least` and `at_most` |
-| `apparent_bytes` | What `du` would have told you |
-| `owner` | The repository, checkout or Xcode project, and the evidence for it |
-| `git` | Changed, untracked, ignored, unchecked and unpushed counts, and any unfinished merge or rebase |
-| `tracked_files` | Files Git tracks inside a build folder, which no build brings back |
-| `lends_to` | Folders that break if this one goes |
-| `in_use_by` | Your processes with files open there |
-| `gaps`, `unread` | What it could not read |
+| `walk` | A folder, entry or metadata path could not be read, or a mount or cloud item was skipped. Sizes cover observed entries only. Missing sharing IDs can count a hard link more than once in apparent bytes and exclude possible savings from the range. |
+| `borrowers` | A path in `unread` could hide a borrower, including an unreadable Git alternates file beyond the roots. Known borrowers still appear. |
+| `checks` | An applicable Git, tracked-file, candidate Git, worktree registration, process, owner existence or local snapshot check could not answer. |
 
-**`null` means unknown, never "none".** If something unreadable could be hiding a borrower, `coroner` says so.
+Each `issues[]` entry names a `check`, a stable `code` and a `path`. `unread` identifies a path the walk or dependency search could not inspect. `elsewhere` names the root containing skipped entries. `check_failed` identifies an unavailable result, including tool errors, timeouts and warnings. `ambiguous_path` means process output could not rule out a match. `partial_store` marks a selection inside a borrowed Git object store whose individual dependencies are unknown. A null issue path applies to the whole scan.
 
-**It never says "safe".** A finished folder and a paused one look the same on the slab. That call is yours.
+`roots` preserves argument order after resolving symlinks. `targets` lists roots, checkouts, worktrees and build folders by descending `frees_bytes.at_most`, then ascending path. A parent includes its children. Never sum the rows. Use `together` for all roots combined. All sizes are bytes. Local snapshots can delay actual recovery.
+
+| Target field | How to interpret it |
+| --- | --- |
+| `frees_bytes`, `apparent_bytes` | Lower and upper reclaim estimates, and allocated space counting clones in full |
+| `inside`, `files`, `gaps` | Enclosing target (null at the top), observed file count, and counts of unreadable and skipped entries |
+| `owner` | Best available path and evidence. Null `exists` means unconfirmed or unidentified. Null `branch` means no branch established, including a detached HEAD. |
+| `checks.git`, `checks.tracked_files` | `ok` accompanies a value. `failed` and `inapplicable` both accompany null. |
+| `git` | Checkouts and worktrees only. Includes changed, untracked, ignored and unchecked counts. Unpushed commits are relative to local remote-tracking refs. Null `unfinished` in a Git result means no operation detected. |
+| `tracked_files` | Generated folders with a known enclosing checkout only. Zero still leaves room for unique untracked work. |
+| `nested_git` | Observed nested repositories. Null when unreadable entries may hide the first one. |
+| `lends_to` | Borrowers and linked worktrees. With none observed, `[]` means complete borrower coverage in scope and null means incomplete coverage. |
+| `in_use_by` | Current user's observed processes. Null means unknown. An empty list cannot rule out paused work. |
 
 ## Install
 
@@ -60,13 +116,11 @@ blood build coroner.main --release -o coroner
 install -m 755 coroner ~/.local/bin/
 ```
 
-Scan the folders you might delete **together with** every folder that could borrow from them. It cannot see borrowers outside the scan, and will not warn you about them.
-
 ## Hands off the evidence
 
 Git runs inside a macOS sandbox that denies every write and all network access, so not even a repository's own filters can change anything. Nothing is fetched and no hook runs.
 
-`blood test` runs the tests. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
+`blood test` runs the Blood suite. Run `python3 tests/cli.py ./coroner` as a regular user to check the release binary against disposable fixtures. `python3 tests/volumes.py ./coroner` checks identities across two scratch APFS volumes. `python3 tests/freed.py ./coroner` deletes folders on a scratch disk image and compares what came back with the prediction.
 
 ## Next of kin
 

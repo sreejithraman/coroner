@@ -1,7 +1,7 @@
 /// Finds what a target belongs to, and says how it knows.
 namespace coroner
 
-@derive(std.Json) pub struct Owner {
+@derive(std.Json, Eq) pub struct Owner {
     /// The project, repository or worktree. Null when nothing on disk names it.
     path: Option<str> = .None
     /// Whether that path is still there or, for a worktree, whether its repository still lists it.

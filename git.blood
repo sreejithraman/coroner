@@ -1,7 +1,7 @@
 /// What Git knows about a checkout. macOS enforces that asking changes nothing.
 namespace coroner
 
-@derive(std.Json) pub struct GitState {
+@derive(std.Json, Eq) pub struct GitState {
     head: str
     /// Tracked files with staged or unstaged changes, conflicts included.
     changed: u64
@@ -97,4 +97,73 @@ priv fn first_parts(path: str, count: u64) -> Option<str> {
 
 priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     try { std.sys.Fs.lstat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+@derive(std.Json, Copy, Eq, Ord) pub struct GitFiles { tracked: u64, untracked: u64, ignored: u64 }
+@derive(std.Json, Eq, Ord) pub struct PathGit { path: str, checkout: Option<str>, check: str, files: Option<GitFiles> }
+
+priv fn entries(list: str) -> u64 {
+    let count: u64 = 0
+    for i in 0..list.len() { if list.byte(i) == 0 { count += 1 } }
+    count
+}
+
+priv fn path_files(checkout: str, path: str) -> Option<GitFiles> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let whole = checkout == path
+    let tracked = if whole {
+        if !is_checkout(checkout) { return .None }
+        entries(git(checkout, ["ls-files", "-z"])?)
+    } else { tracked_files(checkout, path)? }
+    let name = if whole { "." } else { path[child(checkout, "").len()..path.len()].clone() }
+    let .Some(new) = git(checkout, ["--literal-pathspecs", "ls-files", "-z", "--others", "--exclude-standard", "--", name.clone()]) else { return .None }
+    let .Some(ignored) = git(checkout, ["--literal-pathspecs", "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", name.clone()]) else { return .None }
+    .Some(GitFiles { tracked, untracked: entries(new), ignored: entries(ignored) })
+}
+
+/// Treat registrations as leads only. Never enter the paths Git prints.
+priv fn registrations(repo: str, bare: bool) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Env } {
+    if bare {
+        let .Some(dir) = git(repo, ["rev-parse", "--absolute-git-dir"]) else { return .None }
+        if record(dir) != repo { return .None }
+    } else if !is_checkout(repo) { return .None }
+    let .Some(text) = git(repo, ["worktree", "list", "--porcelain", "-z"]) else { return .None }
+    let paths: Vec<str> = []
+    for block in text.split("\0\0") {
+        if block == "" { continue }
+        let fields = block.split("\0")
+        if !fields[0].starts_with("worktree /") { return .None }
+        if !fields.contains("bare") { paths.push(fields[0][9..fields[0].len()].clone()) }
+    }
+    .Some(paths)
+}
+
+pub fn inspect_selection(roots: Vec<str>, scopes: Vec<GitScope>, gaps: bool, mut issues: Vec<Issue>) -> (Vec<PathGit>, Option<Vec<str>>) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let evidence: Vec<PathGit> = []
+    let seen: Set<str> = Set.new()
+    let outside: Vec<str> = []
+    let incomplete = gaps
+    for scope in scopes {
+        let unread = scope.repo is .Unread
+        if unread { incomplete = true }
+        let checkout = scope.repo.checkout()
+        let applies = checkout != ""
+        let files: Option<GitFiles> = if applies { path_files(checkout, scope.path) } else { .None }
+        let check = status(applies || unread, files.is_some())
+        if check == "failed" { issues.push(Issue { check: "candidate_git", path: .Some(scope.path.clone()) }) }
+        evidence.push(PathGit {
+            path: scope.path.clone(), checkout: if applies { .Some(checkout.clone()) } else { .None }, check, files
+        })
+        let repo = if scope.repo is .Bare(path) { path.clone() } else { checkout }
+        if repo == "" || !seen.insert(repo.clone()) { continue }
+        if registrations(repo, !applies) is .Some(paths) {
+            for path in paths {
+                if !contains_path(roots, path) && !outside.contains(path) { outside.push(path.clone()) }
+            }
+        } else {
+            incomplete = true
+            issues.push(Issue { check: "worktrees", path: .Some(repo.clone()) })
+        }
+    }
+    outside.sort()
+    (evidence, if incomplete && outside.is_empty() { .None } else { .Some(outside) })
 }

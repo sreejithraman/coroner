@@ -101,3 +101,21 @@ pub fn borrowers(path: str, loans: Vec<Loan>, by_path: Map<str, u32>, targets: V
     }
     out
 }
+
+/// Filter by repository before any grouping. A generated folder can contain both
+/// a selected checkout and another checkout that still needs its objects.
+pub fn surviving_borrowers(paths: Vec<str>, loans: Vec<Loan>, mut partial: Set<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for loan in loans {
+        if contains_path(paths, loan.borrower) { continue }
+        if !contains_path(paths, loan.lender) {
+            // Git records whole stores. It cannot tell which packs a borrower needs.
+            for path in paths { if path.starts_with(child(loan.lender, "")) { partial.insert(path.clone()) } }
+            continue
+        }
+        let who = if last_name(loan.borrower) == ".git" { std.path.parent(loan.borrower) ?? "" } else { loan.borrower.clone() }
+        if !found.contains(who) { found.push(who) }
+    }
+    found.sort()
+    found
+}
