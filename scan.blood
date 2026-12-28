@@ -246,7 +246,7 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
         if !e.dir {
             out.parts[at].tally.files += 1
             if e.shares() {
-                out.parts[at].shared.push(Shared { ino: e.ino, links: e.links, allocated: e.allocated, private: e.private, clone_id: e.clone_id, clones: e.clones })
+                out.parts[at].shared.push(Shared { device: e.device, ino: e.ino, links: e.links, allocated: e.allocated, private: e.private, clone_id: e.clone_id, clones: e.clones })
             } else {
                 out.parts[at].tally.apparent += e.allocated
                 out.parts[at].tally.at_least += e.allocated
