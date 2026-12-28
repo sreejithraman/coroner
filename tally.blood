@@ -14,8 +14,20 @@ namespace coroner
 
 pub fn Entry.shares(e: Entry) -> bool { e.links > 1 || e.clones > 1 || e.private < e.allocated }
 
+@derive(std.Json, Copy, Eq) pub struct Activity {
+    newest_mtime_ms: Option<i64> = .None
+    missing_mtimes: u64 = 0
+}
+
+pub fn Activity.include(mut a: Activity, time: Option<i64>) {
+    if time is .Some(value) {
+        a.newest_mtime_ms = .Some(std.num.max(value, a.newest_mtime_ms ?? value))
+    }
+}
+
 /// Totals for a target and everything below it.
-@derive(Copy) pub struct Tally {
+pub struct Tally {
+    activity: Activity = Activity {}
     files: u64 = 0
     /// What `du` reports: every clone in full, every hard link once.
     apparent: u64 = 0

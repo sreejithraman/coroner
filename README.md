@@ -34,6 +34,24 @@ Paths resolve from the working directory. A missing directory, file or symlink r
 - `selection.git[]` gives each selected path and nested repository its own check. For a checkout, `files` counts tracked index entries, untracked files and ignored files under that path. Git treats names literally. Counts from different repositories can overlap. `files` is null when the check failed or no checkout applies. See `check` and `candidate_git` issues.
 - `selection.outside_worktrees` lists paths Git registers beyond the scan for the relevant repositories. These are leads only. Coroner never adds them to the walk. Registrations can be stale. Check `worktrees` issues and selection gaps for missing evidence. If either prevents a full result and no leads were found, the list is null.
 
+## Recheck the same scope
+
+Save reports outside the scan. Repeat the roots and candidates explicitly.
+
+```sh
+coroner --candidate ~/Projects/cache ~/Projects > previous.json &&
+coroner --candidate ~/Projects/cache ~/Projects --since previous.json > current.json &&
+jq '{scan_ms, coverage, comparison}' current.json
+```
+
+`--since` reads one regular file. Coroner stores no history and never follows paths from that file. Order and aliases can change. The resolved root set and collapsed candidate set must match. A missing requested folder, different scope, unreadable or malformed report, or unsupported version gives stderr and exit 2. A report with a comparison can be the next input. Previous comparisons and scan time never count as changes.
+
+- `scan_ms` is the start time in Unix milliseconds. `activity.newest_mtime_ms` is the latest observed modification time of non-directory entries, in the same units, for all roots, a target or the candidate union. Null means no time was observed. Check `activity.missing_mtimes` for observed entries without times and `gaps` for skipped entries. Times can be preserved, reset or in the future. They cannot establish last use.
+- Target `identity` and `selection.identities[]` give directory device and inode, including arbitrary candidates. Null identity means unavailable. Preserve integer precision. A changed pair at one path gives `replaced` or a path in `replaced_candidates`. Devices can be remounted and IDs reused. A scan is not atomic.
+- `comparison` is null without `--since`. Otherwise `scan`, `selection` and each target’s `before` hold **old values of changed fields only**. Look up current values in the new report. An absent key means no observed difference for that field. A present null is the actual prior null. Compare the two `together` ranges directly for each scope. Never sum target changes.
+- `comparison.targets` lists differences in path order. Matched rows are `changed` or `replaced`. A one-sided row is `added` or `disappeared` only when the walk missing it was complete. Otherwise it is `previously_unobserved` or `unobserved`, respectively. A target can lose its classification while the directory remains. A disappearance never proves deletion.
+- `previous_scan_ms` is null for undated v1 input. `unavailable` lists older v1 evidence excluded from comparison. Without prior walk coverage, new rows are `previously_unobserved`. Empty differences mean only that the comparable observations agree. Check both scans for gaps, failed probes and unknown identities.
+
 ## `du` is an unreliable witness
 
 <img align="right" width="380" src="docs/clones.jpg" alt="Two hard drives on one slab, fed by a single shared vessel.">

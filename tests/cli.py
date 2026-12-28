@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -50,6 +51,7 @@ class Contract(unittest.TestCase):
             self.assertEqual(set(row), set(schema["$defs"]["target"]["required"]))
         self.assertEqual(data["version"], 1)
         self.assertIsNone(data["selection"])
+        self.assertIsNone(data["comparison"])
         self.assertEqual(data["roots"], list(map(str, roots)))
         self.assertEqual(data["coverage"]["checks"], "partial" if any(
             i["code"] in ("check_failed", "ambiguous_path") for i in data["issues"]
@@ -60,6 +62,257 @@ class Contract(unittest.TestCase):
         if data["local_snapshots"] is None:
             self.assertIn(dict(check="local_snapshots", code="check_failed", path=None), data["issues"])
         return data
+
+    def test_scan_evidence(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve()
+            chosen = root / "ordinary"
+            chosen.mkdir()
+            empty = self.output(root, "--candidate", chosen)
+            self.assertIsNone(empty["selection"]["activity"]["newest_mtime_ms"])
+            for parent, stamp in ((chosen, 1250), (root, 2500)):
+                item = parent / "file"
+                item.write_text("content")
+                os.utime(item, ns=(0, stamp * 1_000_000))
+            start = time.time_ns() // 1_000_000
+            data = self.output(root, "--candidate", chosen)
+            self.assertLessEqual(start, data["scan_ms"])
+            self.assertLessEqual(data["scan_ms"], time.time_ns() // 1_000_000)
+            row, = data["targets"]
+            self.assertEqual(row["identity"], dict(device=root.stat().st_dev, inode=root.stat().st_ino))
+            self.assertEqual(row["activity"], dict(newest_mtime_ms=2500, missing_mtimes=0))
+            self.assertEqual(data["activity"], row["activity"])
+            self.assertEqual(data["selection"]["activity"], dict(newest_mtime_ms=1250, missing_mtimes=0))
+            self.assertEqual(data["selection"]["identities"], [
+                dict(path=str(chosen), identity=dict(device=chosen.stat().st_dev, inode=chosen.stat().st_ino))])
+
+    def test_since_same_scope(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            a, b, prior = [Path(tmp).resolve() / n for n in ("a", "b", "previous.json")]
+            a.mkdir()
+            b.mkdir()
+            data = self.output(a, b, "--candidate", a, "--candidate", b)
+            data["scan_ms"] = 123
+            data["targets"].reverse()
+            for key in ("git", "paths", "identities"):
+                data["selection"][key].reverse()
+            data["extra"] = "future v1"
+            prior.write_text(json.dumps(data))
+            before = snapshot(prior.parent)
+            again = self.output("--since", prior, b, a, "--candidate", b, "--candidate", a)
+            self.assertEqual(again["roots"], [str(b), str(a)])
+            self.assertEqual(again["comparison"], dict(previous_scan_ms=123, unavailable=[],
+                                                       scan={}, selection={}, replaced_candidates=[], targets=[]))
+            self.assertEqual(snapshot(prior.parent), before)
+
+    def test_since_changes(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "root"
+            prior = root.with_name("previous.json")
+            build = root / ".build"
+            candidate = build / "cache"
+            candidate.mkdir(parents=True)
+            (root / "Package.swift").touch()
+            args = [root, "--candidate", candidate]
+            old = self.output(*args)
+            prior.write_text(json.dumps(old))
+            (candidate / "file").write_bytes(os.urandom(1 << 20))
+            new = self.output(*args, "--since", prior)
+            diff = new["comparison"]
+            self.assertEqual(diff["scan"]["together"], dict(at_least=0, at_most=0))
+            self.assertEqual(new["together"], dict(at_least=1 << 20, at_most=1 << 20))
+            self.assertEqual(diff["selection"]["apparent_bytes"], 0)
+            self.assertIsNone(diff["selection"]["activity"]["newest_mtime_ms"])
+            self.assertEqual([r["path"] for r in diff["targets"]], [str(root), str(build)])
+            for row in diff["targets"]:
+                self.assertEqual(row["status"], "changed")
+                self.assertEqual(row["before"]["files"], 1 if row["path"] == str(root) else 0)
+                self.assertEqual(row["before"]["frees_bytes"]["at_most"], 0)
+            prior.write_text(json.dumps(new))
+            build.rename(root.with_name("saved"))
+            candidate.mkdir(parents=True)
+            again = self.output("--since", prior, *args)["comparison"]
+            self.assertEqual(again["replaced_candidates"], [str(candidate)])
+            self.assertEqual(again["targets"][1]["status"], "replaced")
+            self.assertIn("identity", again["targets"][1]["before"])
+
+    def test_since_observation_gaps(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "root"
+            prior = root.with_name("previous.json")
+            project = root / "project"
+            build = project / ".build"
+            build.mkdir(parents=True)
+            (project / "Package.swift").touch()
+            (build / "hidden").write_text("keep")
+            old = self.output(root)
+            prior.write_text(json.dumps(old))
+
+            def status(report):
+                rows = {r["path"]: r["status"] for r in report["comparison"]["targets"]}
+                return rows[str(build)]
+
+            project.chmod(0)
+            try:
+                partial = self.output(root, "--since", prior)
+                self.assertEqual(status(partial), "unobserved")
+                self.assertIn("gaps", partial["comparison"]["scan"])
+                self.assertIn("issues", partial["comparison"]["scan"])
+                self.assertIsNone(partial["activity"]["newest_mtime_ms"])
+                self.assertEqual(partial["gaps"]["unreadable"], 1)
+            finally:
+                project.chmod(0o700)
+            prior.write_text(json.dumps(partial))
+            self.assertEqual(status(self.output(root, "--since", prior)), "previously_unobserved")
+            prior.write_text(json.dumps(old))
+            saved = root.with_name("saved")
+            build.rename(saved)
+            absent = self.output(root, "--since", prior)
+            self.assertEqual(status(absent), "disappeared")
+            saved.rename(build)
+            prior.write_text(json.dumps(absent))
+            self.assertEqual(status(self.output(root, "--since", prior)), "added")
+
+    def test_since_older_v1(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "scan"
+            root.mkdir()
+            prior = root.with_name("previous.json")
+            old = self.output(root)
+            for key in ("scan_ms", "activity", "comparison", "selection", "coverage", "issues"):
+                del old[key]
+            for key in ("activity", "identity", "checks"):
+                del old["targets"][0][key]
+            prior.write_text(json.dumps(old))
+            diff = self.output(root, "--since", prior)["comparison"]
+            self.assertIsNone(diff["previous_scan_ms"])
+            self.assertCountEqual(diff["unavailable"], ["scan_ms", "identity", "activity", "coverage", "issues", "checks"])
+            self.assertEqual(diff["targets"], [])
+            self.assertNotIn("issues", diff["scan"])
+            chosen = self.output(root, "--candidate", root)
+            for key in ("scan_ms", "activity", "comparison"):
+                del chosen[key]
+            for key in ("activity", "identity"):
+                del chosen["targets"][0][key]
+            for key in ("activity", "identities"):
+                del chosen["selection"][key]
+            prior.write_text(json.dumps(chosen))
+            diff = self.output(root, "--candidate", root, "--since", prior)["comparison"]
+            self.assertCountEqual(diff["unavailable"], ["scan_ms", "identity", "activity"])
+            self.assertEqual(diff["selection"], {})
+            self.assertEqual(diff["replaced_candidates"], [])
+
+    def test_since_invalid(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "root"
+            other, prior = root.with_name("other"), root.with_name("previous.json")
+            chosen = root / "cache"
+            chosen.mkdir(parents=True)
+            other.mkdir()
+            old = self.output(root, "--candidate", chosen)
+            prior.write_text(json.dumps(old))
+            for args, reason in [
+                ([root, "--since"], "usage"), (["--since", prior], "usage"),
+                ([root, "--since", prior, "--since", prior], "usage"),
+                ([root, "--since", root], "regular file"),
+                ([root, "--since", root / "missing"], "cannot read"),
+                ([other, "--since", prior], "roots"),
+                ([root, "--since", prior], "candidates"),
+                ([root, "--candidate", root, "--since", prior], "candidates"),
+            ]:
+                with self.subTest(args=args):
+                    result = self.invoke(*args, code=2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(reason, result.stderr)
+            row, = old["targets"]
+            for text, reason in [
+                ("{", "invalid"), ("null", "invalid"), ('{"version":1}', "invalid"),
+                (json.dumps(old) + "{}", "invalid"), ('{"version":42}', "version 42"),
+                (json.dumps(dict(old, targets=[])), "invalid"),
+                (json.dumps(dict(old, targets=[row, row])), "invalid"),
+                (json.dumps(dict(old, targets=[row, dict(row, path=str(other))])), "invalid"),
+                (json.dumps(dict(old, together=dict(at_least=2, at_most=1))), "invalid"),
+                (json.dumps(dict(old, selection=dict(old["selection"], identities=[]))), "invalid"),
+                (json.dumps(dict(old, targets=[dict(row, files="oops")])), "invalid"),
+            ]:
+                with self.subTest(reason=reason, size=len(text)):
+                    prior.write_text(text)
+                    result = self.invoke(root, "--candidate", chosen, "--since", prior, code=2)
+                    self.assertEqual(result.stdout, "")
+                    self.assertIn(reason, result.stderr)
+                    self.assertEqual(prior.read_text(), text)
+
+    def test_since_dependencies_and_use(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "scan"
+            repo = root / "repo"
+            repo.mkdir(parents=True)
+            git(repo, "init", "-q")
+            git(repo, "commit", "--allow-empty", "-qm", "fixture")
+            prior = root.with_name("previous.json")
+            args = [root, "--candidate", repo]
+            old = self.output(*args)
+            prior.write_text(json.dumps(old))
+            borrowers = [root / name for name in ("first", "second")]
+            for borrower in borrowers:
+                git(root, "clone", "-q", "--shared", repo, borrower)
+            with (repo / "open").open("w") as handle:
+                handle.write("active")
+                handle.flush()
+                new = self.output(*args, "--since", prior)
+                by_path = {row["path"]: row for row in new["targets"]}
+                row = by_path[str(repo)]
+                self.assertEqual(row["git"]["untracked"], 1)
+                self.assertIn(os.getpid(), [user["pid"] for user in row["in_use_by"]])
+                self.assertEqual(new["selection"]["lends_to"], list(map(str, borrowers)))
+                diff = new["comparison"]
+                before = {r["path"]: r["before"] for r in diff["targets"]}[str(repo)]
+                self.assertEqual(before["git"]["untracked"], 0)
+                self.assertEqual(before["lends_to"], [])
+                self.assertEqual(before["in_use_by"], [])
+                self.assertEqual(diff["selection"]["lends_to"], [])
+                self.assertEqual(diff["selection"]["git"][0]["files"]["untracked"], 0)
+                row["lends_to"].reverse()
+                new["selection"]["lends_to"].reverse()
+                prior.write_text(json.dumps(new))
+                again = self.output("--since", prior, *args)
+                self.assertEqual(again["comparison"]["targets"], [])
+                self.assertEqual(again["comparison"]["selection"], {})
+
+    def test_since_missing_evidence(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = Path(tmp).resolve() / "root"
+            root.mkdir()
+            prior = root.with_name("previous.json")
+            old = self.output(root, "--candidate", root)
+            old["targets"][0]["identity"] = None
+            old["selection"]["identities"][0]["identity"] = None
+            old["selection"]["lends_to"] = None
+            old["coverage"]["borrowers"] = "partial"
+            old["unread"] = [str(root.with_name("outside"))]
+            old["issues"].append(dict(check="lends_to", code="unread", path=old["unread"][0]))
+            prior.write_text(json.dumps(old))
+            current = self.output(root, "--candidate", root, "--since", prior)
+            diff = current["comparison"]
+            self.assertEqual(diff["replaced_candidates"], [])
+            self.assertEqual(diff["targets"], [dict(path=str(root), status="changed", before=dict(identity=None))])
+            self.assertIsNone(diff["selection"]["lends_to"])
+            self.assertEqual(current["selection"]["lends_to"], [])
+            self.assertEqual(diff["scan"]["unread"], old["unread"])
+            self.assertEqual(current["unread"], [])
+
+            # Input order must not change even the old values printed for a changed set.
+            users = [dict(pid=99, command="b"), dict(pid=1, command="a")]
+            old["targets"][0]["in_use_by"] = users
+            old["issues"].append(dict(check="walk", code="unread", path=str(root)))
+            prior.write_text(json.dumps(old))
+            first = self.output(root, "--candidate", root, "--since", prior)["comparison"]
+            users.reverse()
+            old["issues"].reverse()
+            prior.write_text(json.dumps(old))
+            second = self.output(root, "--candidate", root, "--since", prior)["comparison"]
+            self.assertEqual(first, second)
+            self.assertEqual(first["targets"][0]["before"]["in_use_by"], users)
 
     def test_order(self):
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -102,7 +355,7 @@ class Contract(unittest.TestCase):
         for flag in ("-h", "--help"):
             result = self.invoke(flag)
             self.assertEqual(result.stdout, "")
-            for term in ("--schema", "--candidate PATH", "selection", "outside_worktrees", "coverage", "partial", "read-only", "noninteractive"):
+            for term in ("--schema", "--since", "scan_ms", "identity", "newest_mtime_ms", "--candidate PATH", "selection", "outside_worktrees", "coverage", "partial", "read-only", "noninteractive"):
                 self.assertIn(term, result.stderr)
 
     def test_invalid(self):

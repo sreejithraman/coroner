@@ -1,7 +1,7 @@
 /// Reports what takes space, what deleting it would free, and what it belongs to. Never deletes.
 namespace coroner
 
-priv const USAGE: str = "usage: coroner [--candidate PATH]... FOLDER... > report.json
+priv const USAGE: str = "usage: coroner [--candidate PATH]... FOLDER... [--since previous.json] > report.json
        coroner --schema
        coroner -h | --help
 
@@ -20,6 +20,16 @@ selection is null without candidates. Otherwise read selection.together for the
 union, gaps for missed entries, and lends_to for surviving borrowers in scope.
 selection.git counts tracked, untracked and ignored entries per path.
 outside_worktrees lists registrations beyond the scan as leads only.
+
+--since reads one prior v1 file. Supply the same resolved roots and candidates.
+Invalid input or changed scope exits 2. No history is stored or paths added.
+comparison is null by default. scan, selection and targets[].before give old
+values of changed fields. Read new values above. unavailable lists older v1
+gaps. A target can disappear from the report without being deleted. Incomplete
+walks give unobserved or previously_unobserved on the missing side.
+scan_ms and activity.newest_mtime_ms use Unix milliseconds. The latter is
+null without observed file times. Check missing_mtimes and gaps. Directory
+identity is device and inode or null. IDs can be reused. Scans are not atomic.
 
 Read coverage first. A partial walk skips unreadable entries, mounts or cloud
 data. Check gaps (counts), unread (paths) and issues (check, code, path).
@@ -41,18 +51,18 @@ targets are ordered by frees_bytes.at_most descending, then path ascending.
                    borrower coverage. Null means none seen with incomplete coverage.
   in_use_by        current user's observed processes. [] cannot rule out paused work."
 
-@derive(std.Json, Copy) pub struct Frees { at_least: u64, at_most: u64 }
+@derive(std.Json, Copy, Eq) pub struct Frees { at_least: u64, at_most: u64 }
 
-@derive(std.Json, Copy) pub struct Gaps {
+@derive(std.Json, Copy, Eq) pub struct Gaps {
     /// Folders and entries that could not be read. Their sizes are missing.
     unreadable: u64
     /// Mounts and files kept in the cloud, which were not entered.
     elsewhere: u64
 }
 
-@derive(std.Json) pub struct Coverage { walk: str, borrowers: str, checks: str }
-@derive(std.Json) pub struct Issue { check: str, code: str = "check_failed", path: Option<str> = .None }
-@derive(std.Json) pub struct Checks { git: str, tracked_files: str }
+@derive(std.Json, Eq) pub struct Coverage { walk: str, borrowers: str, checks: str }
+@derive(std.Json, Eq, Ord) pub struct Issue { check: str, code: str = "check_failed", path: Option<str> = .None }
+@derive(std.Json, Eq) pub struct Checks { git: str, tracked_files: str }
 
 priv fn status(applicable: bool, known: bool) -> str {
     if !applicable { "inapplicable" } else if known { "ok" } else { "failed" }
@@ -60,7 +70,18 @@ priv fn status(applicable: bool, known: bool) -> str {
 
 priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "complete" } }
 
+@derive(std.Json, Eq, Copy, Ord) pub struct DirectoryId { device: u64, inode: u64 }
+@derive(std.Json, Eq, Ord) pub struct CandidateId { path: str, identity: Option<DirectoryId> }
+
+priv fn directory_id(path: str) -> Option<DirectoryId> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir || st.inode == 0 || st.dev == 0 { return .None }
+    .Some(DirectoryId { device: st.dev, inode: st.inode })
+}
+
 @derive(std.Json) pub struct Row {
+    identity: Option<DirectoryId>
+    activity: Option<Activity>
     path: str
     kind: str
     /// The target around this one. Its sizes include this one.
@@ -81,10 +102,12 @@ priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "comple
     /// Null when unknown. An empty list does not rule out a paused task.
     in_use_by: Option<Vec<User>>
     gaps: Gaps
-    checks: Checks
+    checks: Checks = Checks { git: "", tracked_files: "" }
 }
 
 @derive(std.Json) pub struct Selection {
+    activity: Option<Activity>
+    identities: Vec<CandidateId> = []
     paths: Vec<str>
     git: Vec<PathGit>
     outside_worktrees: Option<Vec<str>>
@@ -96,6 +119,8 @@ priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "comple
 }
 
 @derive(std.Json) pub struct Report {
+    scan_ms: Option<i64>
+    activity: Option<Activity>
     version: u64
     roots: Vec<str>
     /// Deleting every root at once. More than the sum of the rows when they share clones.
@@ -107,8 +132,8 @@ priv fn coverage(partial: bool) -> str { if partial { "partial" } else { "comple
     /// What could not be read. Until these are ruled out, a folder with no known borrower has a null
     /// `lends_to`.
     unread: Vec<str>
-    coverage: Coverage
-    issues: Vec<Issue>
+    coverage: Coverage = Coverage { walk: "", checks: "", borrowers: "" }
+    issues: Vec<Issue> = []
     targets: Vec<Row>
     selection: Option<Selection>
 }
@@ -150,11 +175,12 @@ priv fn check_issues(rows: Vec<Row>, processes_known: bool, snapshots_known: boo
     issues
 }
 
-pub fn report(roots: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn report(roots: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
     evaluate(roots, [])
 }
 
-pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
+pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.sys.Clock, std.tasks.Tasks, std.os.Libc, Folder, std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let scan_ms = std.sys.Clock.wall().ns / 1_000_000
     let c = census(roots, candidates)
     let by_hash: Map<str, str> = Map.new()
     for p in c.projects {
@@ -175,7 +201,7 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tas
         // A folder given on the command line may also be a checkout or a build. Keep that row only.
         if t.kind == .Everything || t.kind == .Root && by_path.lookup(t.path) != Option.Some(t.id) { continue }
         let up: view Target = c.targets[t.parent.to_u64()]
-        let sum: view Tally = c.tallies[t.id.to_u64()]
+        let sum = c.tallies[t.id.to_u64()].clone()
         let inspect_git = t.kind.has_git()
         let inspect_index = t.kind.generated() && t.checkout != ""
         let state: Option<GitState> = if inspect_git { git_state(t.path) } else { .None }
@@ -183,6 +209,7 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tas
         let found = borrowers(t.path, loans.found, by_path, c.targets)
         found.sort()
         rows.push(Row {
+            identity: directory_id(t.path), activity: .Some(sum.activity)
             checks: Checks { git: status(inspect_git, state.is_some()), tracked_files: status(inspect_index, tracked.is_some()) }
             path: t.path.clone(), kind: t.kind.label()
             inside: if t.parent == 0 || up.path == t.path { .None } else { .Some(up.path.clone()) }
@@ -198,13 +225,16 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tas
         if a.frees_bytes.at_most == b.frees_bytes.at_most { a.path.cmp(b.path) }
         else { b.frees_bytes.at_most.cmp(a.frees_bytes.at_most) }
     }
-    let all: view Tally = c.tallies[0]
+    let all = c.tallies[0].clone()
     let local_snapshots = snapshots()
     let issues = check_issues(rows, using.is_some(), local_snapshots.is_some())
     let selection: Option<Selection> = if candidates.is_empty() { .None } else {
         let sum = c.selected
         let (git, outside_worktrees) = inspect_selection(roots, c.scopes, sum.unreadable > 0 || sum.elsewhere > 0, mut issues)
+        let identities: Vec<CandidateId> = []
+        for path in candidates { identities.push(CandidateId { path: path.clone(), identity: directory_id(path) }) }
         .Some(Selection {
+            identities, activity: .Some(sum.activity)
             git, outside_worktrees
             paths: candidates.clone(), files: sum.files, apparent_bytes: sum.apparent
             together: sum.frees(), gaps: sum.gaps(), lends_to: lent(surviving_borrowers(candidates, loans.found), unread)
@@ -223,6 +253,7 @@ pub fn evaluate(roots: Vec<str>, candidates: Vec<str>) -> Report needs { std.tas
         }
     }
     Report {
+        scan_ms: .Some(scan_ms), activity: .Some(all.activity)
         selection, version: 1, roots: roots.clone(), together: all.frees(), apparent_bytes: all.apparent
         gaps: all.gaps(), local_snapshots, unread, coverage: scope, issues, targets: rows
     }
@@ -254,22 +285,23 @@ pub fn check_roots(args: Vec<str>) -> std.Result<Vec<str>, str> needs { std.sys.
     .Ok(roots)
 }
 
-priv struct Query { roots: Vec<str>, candidates: Vec<str> }
+priv struct Query { roots: Vec<str>, candidates: Vec<str>, since: Option<str> }
 
 priv fn query(args: Vec<str>) -> std.Result<Query, str> needs { std.sys.Process, std.sys.Fs } {
     let folders: Vec<str> = []
     let paths: Vec<str> = []
-    let take_path = false
+    let since: Option<str> = .None
+    let option = ""
     for a in args {
-        if take_path {
+        if option != "" {
             if a.starts_with("-") { return .Err(USAGE) }
-            paths.push(a.clone())
-            take_path = false
-        } else if a == "--candidate" { take_path = true }
+            if option == "--since" { since = .Some(a.clone()) } else { paths.push(a.clone()) }
+            option = ""
+        } else if a == "--candidate" || a == "--since" && since is .None { option = a.clone() }
         else if a.starts_with("-") { return .Err(USAGE) }
         else { folders.push(a.clone()) }
     }
-    if take_path || folders.is_empty() { return .Err(USAGE) }
+    if option != "" || folders.is_empty() { return .Err(USAGE) }
     let roots = match check_roots(folders) { .Ok(r) => r, .Err(why) => return .Err(why) }
     let resolved: Vec<str> = []
     for name in paths {
@@ -280,7 +312,7 @@ priv fn query(args: Vec<str>) -> std.Result<Query, str> needs { std.sys.Process,
     resolved.sort()
     let candidates: Vec<str> = []
     for path in resolved { if !contains_path(candidates, path) { candidates.push(path.clone()) } }
-    .Ok(Query { roots, candidates })
+    .Ok(Query { roots, candidates, since })
 }
 
 priv fn emit(out: [u8]) -> u8 needs { std.sys.Stdio } {
@@ -301,7 +333,15 @@ pub fn main() -> u8 {
             .Err(why) => { std.sys.Stdio.eprintln("coroner: $why"); 2 }
             .Ok(q) => {
                 let out = std.bytes.Bytes.new()
-                let result = if q.candidates.is_empty() { report(q.roots) } else { evaluate(q.roots, q.candidates) }
+                let old: Option<Report> = if q.since is .Some(path) {
+                    match previous(path, q.roots, q.candidates) {
+                        .Err(why) => { std.sys.Stdio.eprintln("coroner: $why"); return 2 }
+                        .Ok(r) => .Some(move r)
+                    }
+                } else { .None }
+                let fresh = if q.candidates.is_empty() { report(q.roots) } else { evaluate(q.roots, q.candidates) }
+                let comparison: Option<Comparison> = if old is .Some(r) { .Some(compare(r, fresh)) } else { .None }
+                let result = Output { report: move fresh, comparison }
                 std.json.encode_pretty_into(result, std.json.PrettyOptions {}, mut out)
                 out.push_byte('\n')
                 emit(out.view_of())

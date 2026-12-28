@@ -1,7 +1,7 @@
 /// Which running processes have something open in a target, or run from it.
 namespace coroner
 
-@derive(std.Json) pub struct User { pid: u64, command: str }
+@derive(std.Json, Eq, Ord) pub struct User { pid: u64, command: str }
 
 /// Users of each target, by target number. Null when `lsof` could not answer in full. Without root
 /// it sees only this user's processes.

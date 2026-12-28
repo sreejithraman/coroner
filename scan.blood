@@ -188,6 +188,8 @@ priv fn total(targets: Vec<Target>, move parts: Vec<Part>, mut selected: Tally) 
 }
 
 pub fn Tally.add(mut t: Tally, o: Tally) {
+    t.activity.include(o.activity.newest_mtime_ms)
+    t.activity.missing_mtimes += o.activity.missing_mtimes
     t.files += o.files
     t.apparent += o.apparent
     t.at_least += o.at_least
@@ -292,6 +294,8 @@ priv fn Walk.visit(w: Walk, job: Work, mut mine: Vec<Work>, mut out: Batch) need
         if e.elsewhere { out.parts[at].tally.elsewhere += 1; if e.dir { out.unread.push(child(job.path, e.name)) }; continue }
         if !e.dir {
             out.parts[at].tally.files += 1
+            out.parts[at].tally.activity.include(e.mtime_ms)
+            if e.mtime_ms is .None { out.parts[at].tally.activity.missing_mtimes += 1 }
             if e.shares() {
                 out.parts[at].shared.push(Shared { device: e.device, ino: e.ino, links: e.links, allocated: e.allocated, private: e.private, clone_id: e.clone_id, clones: e.clones })
             } else {

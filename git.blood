@@ -1,7 +1,7 @@
 /// What Git knows about a checkout. macOS enforces that asking changes nothing.
 namespace coroner
 
-@derive(std.Json) pub struct GitState {
+@derive(std.Json, Eq) pub struct GitState {
     head: str
     /// Tracked files with staged or unstaged changes, conflicts included.
     changed: u64
@@ -99,8 +99,8 @@ priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
     try { std.sys.Fs.lstat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
 }
 
-@derive(std.Json, Copy) pub struct GitFiles { tracked: u64, untracked: u64, ignored: u64 }
-@derive(std.Json) pub struct PathGit { path: str, checkout: Option<str>, check: str, files: Option<GitFiles> }
+@derive(std.Json, Copy, Eq, Ord) pub struct GitFiles { tracked: u64, untracked: u64, ignored: u64 }
+@derive(std.Json, Eq, Ord) pub struct PathGit { path: str, checkout: Option<str>, check: str, files: Option<GitFiles> }
 
 priv fn entries(list: str) -> u64 {
     let count: u64 = 0

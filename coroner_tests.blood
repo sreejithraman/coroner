@@ -88,7 +88,18 @@ test "bulk attributes identify files on the device reported by stat" {
         assert e.name == "data" && !e.failed && !e.dir
         assert e.device != 0 && e.device.to_u64() == std.sys.stat_dev(st)
         assert e.ino != 0 && e.ino == std.sys.stat_ino(st)
+        assert e.mtime_ms == Option.Some(std.sys.stat_meta(st).modified.ns / 1_000_000)
     }
+}
+
+test "activity keeps a known time across missing observations and nested tallies" {
+    let parent = Tally {}
+    parent.activity.include(.Some(-2000))
+    let nested = Tally { activity: Activity { newest_mtime_ms: .Some(-1000), missing_mtimes: 2 } }
+    parent.add(nested)
+    parent.add(Tally { activity: Activity { missing_mtimes: 1 } })
+    assert parent.activity.newest_mtime_ms == Option.Some(-1000)
+    assert parent.activity.missing_mtimes == 3
 }
 
 test "the path hash matches Xcode's" {
